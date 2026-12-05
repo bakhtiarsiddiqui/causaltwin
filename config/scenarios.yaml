@@ -1,0 +1,11 @@
+powder_handling_v1:
+  description: Simulated powder-handling scenario; not a real-incident reconstruction.
+  outcome: explosion
+  controllables:
+    - feed_rate
+    - cleaning_frequency
+    - fan_maintenance
+    - grounding_quality
+  assumptions:
+    - All listed common causes are observed in v1.
+    - Results must be labeled as simulator-specific.
