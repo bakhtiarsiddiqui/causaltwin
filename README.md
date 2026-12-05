@@ -1,43 +1,50 @@
 # CausalTwin
 
-CausalTwin is a Python 3.11 + Streamlit hackathon MVP for exploring **simulated** industrial-process risk with causal methods. It is inspired by publicly reported industrial risk factors, not a reconstruction of the Sigachi Industries incident or any other real event. It makes no claim that it would have prevented a real incident.
+CausalTwin is a Python 3.11 + Streamlit MVP for exploring **simulated** industrial-process safety with causal discovery, structural `do()` interventions, and bounded minimum-feasible-intervention search. It uses synthetic powder-handling scenarios (`powder_handling_v1`, `v2`, and Wave 1 `v3`) inspired by publicly reported industrial risk factors. **It is not a reconstruction of the Sigachi Industries incident or any other real-world event, and makes no claim that it could have prevented any real incident.**
 
-## Status
+## Wave 1 Status (`powder_handling_v3`)
 
-This repository is an initial, runnable scaffold. The simulator and intervention path are working MVP components. The discovery adapter is deliberately a **lagged-correlation fallback**, clearly labelled as non-causal until Tigramite PCMCI+ is integrated. Dashboard values are calculated at runtime; no performance results are prefilled.
+- **Frozen Baselines Preserved**: `v1` and `v2` equations, ground-truth graphs, and `artifacts/` benchmarks remain intact and loadable.
+- **Wave 1 Expansion (`v3`)**: Adds three observed, non-controllable variables to `v2`: `raw_material_moisture` (`% w/w`, `[0, 15]`), `particle_size_median` (`um`, `[1, 1000]`), and airborne `dust_concentration` (`g/m^3`, `[0, 150]`, distinct from settled `dust_accumulation`).
+- **Causal Discovery & Mechanisms**: Tigramite PCMCI+ (`ParCorr`, $\tau \in [0, 3]$, BH-FDR, moving-block bootstrap) plus `CausalMechanismTwin` (`Ridge` + quadratic `PolynomialFeatures` mechanisms respecting physical `STATE_BOUNDS`).
+- **Interventions & Optimizer**: Matched-CRN `do()` simulator rollouts and bounded discrete search strictly over the 4 operator controls (`feed_rate`, `cleaning_frequency`, `fan_maintenance`, `grounding_quality`), rejecting material properties and state variables.
+- **Dashboard (`app.py`)**: Five-tab Streamlit interface (`Live plant`, `Causal graph`, `What-if`, `Recommendations`, `Evidence & Validation`) supporting scenario selection (`v3` / `v2` / `v1`).
 
-## Quick start
-
-Requires Python 3.11 (the project target):
+## Quick Start & Reproduction
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-pytest
-streamlit run app.py
+
+# Run complete automated test suite (16 tests across V1, V2, and Wave 1 V3)
+PYTHONPATH=. .venv/bin/python -m pytest -v
+
+# Regenerate frozen V2 benchmark artifacts
+PYTHONPATH=. .venv/bin/python scripts/run_benchmarks.py
+
+# Regenerate Wave 1 V2 vs V3 comparison, ablation, and V3 null artifacts
+PYTHONPATH=. .venv/bin/python scripts/run_wave1_benchmarks.py
+
+# Launch Streamlit dashboard
+PYTHONPATH=. .venv/bin/streamlit run app.py
 ```
 
-## Layout
+## Documentation Index
 
-- `simulator/`: declared synthetic structural model, scenarios, and ground truth.
-- `engine/`: predictive baseline, discovery adapter, mechanism-model interface, do-style simulation, recommender, and evaluation.
-- `visualization/`: Streamlit dashboard and Plotly views.
-- `config/scenarios.yaml`: scenario-level configuration.
-- `tests/`: compact end-to-end interface test.
+- [docs/VARIABLE_DICTIONARY.md](docs/VARIABLE_DICTIONARY.md): Variable units, bounds, observability/controllability, and V3 structural equations & edges.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): System diagram and technical methodology.
+- [docs/EVALUATION_REPORT.md](docs/EVALUATION_REPORT.md): V2 vs V3 benchmarks, ablation study, null tests, and honest limitations.
+- [docs/COMPLIANCE.md](docs/COMPLIANCE.md): Challenge requirement matrix.
+- [docs/DEMO.md](docs/DEMO.md): Three-minute demo script.
+- [docs/SUBMISSION_CHECKLIST.md](docs/SUBMISSION_CHECKLIST.md): Pre-submission verification checklist.
 
-## Interfaces
+## Third-Party Dependencies & License Disclosures
 
-- `simulate_observational_data(seed, n_steps)` returns synthetic time-series data.
-- `simulate_intervention({"cleaning_frequency": 0.85}, n_simulations=...)` replaces that control mechanism and produces stochastic rollouts.
-- `discover_graph(data)` returns a `DiscoveryResult`; the initial version is explicitly not PCMCI+.
-- `estimate_effect(intervention)` returns the simulated outcome distribution.
-- `recommend(controls)` evaluates a small intervention grid, using live simulator outcomes.
+- **Tigramite** (`>=5.2`): **GPL-3.0** license — verify compatibility before distribution.
+- **NumPy, pandas, scikit-learn, SciPy, NetworkX**: BSD-3-Clause.
+- **Plotly, Streamlit, PyYAML, pytest, XGBoost (optional)**: MIT / Apache-2.0.
 
-## Dependencies and disclosure
+## Synthetic-Data Disclaimer
 
-The PRD targets NumPy, pandas, scikit-learn, XGBoost, Tigramite, NetworkX, Plotly, and Streamlit. The starter's runnable baseline uses scikit-learn's random forest; XGBoost and Tigramite are declared dependencies for subsequent integration. Tigramite is GPL-3; confirm its licensing is acceptable before distribution. AI-assisted development should be disclosed in any submission where required.
-
-## Constraints
-
-The v1 model assumes observed common causes and validates only against its own declared simulator. It must not be described as validated on real-plant data.
+All datasets, equations, causal graphs, and intervention estimates are **synthetic** and **have not been validated against real industrial plant data**.

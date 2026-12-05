@@ -1,0 +1,40 @@
+{
+  "split": "held_out_eval",
+  "n_seeds": 20,
+  "n_steps": 800,
+  "precision": {
+    "mean": 0.9728,
+    "std": 0.0415,
+    "median": 1.0,
+    "ci95_low": 0.9546,
+    "ci95_high": 0.991
+  },
+  "recall": {
+    "mean": 0.9158,
+    "std": 0.0465,
+    "median": 0.8947,
+    "ci95_low": 0.8954,
+    "ci95_high": 0.9361
+  },
+  "f1": {
+    "mean": 0.9429,
+    "std": 0.0379,
+    "median": 0.9444,
+    "ci95_low": 0.9263,
+    "ci95_high": 0.9595
+  },
+  "shd": {
+    "mean": 1.85,
+    "std": 1.2258,
+    "median": 2.0,
+    "ci95_low": 1.3128,
+    "ci95_high": 2.3872
+  },
+  "lag_accuracy": {
+    "mean": 1.0,
+    "std": 0.0,
+    "median": 1.0,
+    "ci95_low": 1.0,
+    "ci95_high": 1.0
+  }
+}

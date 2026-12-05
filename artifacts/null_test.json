@@ -1,0 +1,25 @@
+{
+  "method": "PCMCI+ (ParCorr, fdr_bh)",
+  "seed": 1001,
+  "n_steps": 800,
+  "original_total_edges": 19,
+  "original_lagged_edges": 8,
+  "original_contemp_edges": 11,
+  "original_f1": 1.0,
+  "row_shuffled_total_edges": 14,
+  "row_shuffled_lagged_edges": 1,
+  "row_shuffled_contemp_edges": 13,
+  "row_shuffled_f1": 0.6061,
+  "col_shuffled_total_edges": 0,
+  "col_shuffled_lagged_edges": 0,
+  "col_shuffled_contemp_edges": 0,
+  "col_shuffled_undirected_edges": 0,
+  "col_shuffled_f1": 0.0,
+  "temporal_null_passed": true,
+  "full_null_passed": true,
+  "frozen_v1_reference": {
+    "original_edges": 21,
+    "shuffled_edges": 25,
+    "v1_true_edges_count": 18
+  }
+}

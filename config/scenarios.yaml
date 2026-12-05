@@ -1,11 +1,69 @@
 powder_handling_v1:
-  description: Simulated powder-handling scenario; not a real-incident reconstruction.
+  version: v1
+  split: frozen_baseline
+  status: frozen
+  description: Frozen v1 synthetic powder-handling scenario preserved for regression audit.
   outcome: explosion
   controllables:
     - feed_rate
     - cleaning_frequency
     - fan_maintenance
     - grounding_quality
+
+powder_handling_v2_dev:
+  version: v2
+  split: development
+  status: frozen
+  description: >
+    Frozen v2 synthetic powder-handling scenario with lag-1 state accumulation,
+    contemporaneous sensing/ignition, nonlinear dust*ignition hazard, threshold alarms,
+    observed confounders, sensor drift, and correlation traps (vibration, temp_alarm_count).
+  outcome: explosion
+  dev_seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+  controllables:
+    - feed_rate
+    - cleaning_frequency
+    - fan_maintenance
+    - grounding_quality
   assumptions:
-    - All listed common causes are observed in v1.
-    - Results must be labeled as simulator-specific.
+    - Common causes (production_rate, ambient_humidity, fan_maintenance, dryer_temp) are observed.
+    - All data is synthetic and results are simulator-specific.
+
+powder_handling_v2_eval:
+  version: v2
+  split: held_out_eval
+  status: frozen
+  description: Disjoint held-out seed split (1000..1019) for unbiased V2 reporting; never tune on this split.
+  outcome: explosion
+  eval_seeds: [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019]
+
+powder_handling_v3_dev:
+  version: v3
+  split: development
+  status: active_wave1
+  description: >
+    Wave 1 expanded synthetic powder-handling scenario extending V2 with raw_material_moisture (% w/w),
+    particle_size_median (um), and airborne dust_concentration (g/m^3).
+  outcome: explosion
+  dev_seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+  controllables:
+    - feed_rate
+    - cleaning_frequency
+    - fan_maintenance
+    - grounding_quality
+  wave1_observed_variables:
+    - raw_material_moisture
+    - particle_size_median
+    - dust_concentration
+  assumptions:
+    - Material properties (moisture, median particle size) are observed exogenous variables, not operator controls.
+    - Airborne dust_concentration (g/m^3) is modeled separately from settled dust_accumulation [0-1].
+    - Synthetic physics only; not validated against real industrial plant measurements.
+
+powder_handling_v3_eval:
+  version: v3
+  split: held_out_eval
+  status: frozen_eval
+  description: Disjoint held-out seed split (2000..2019) for unbiased V3 Wave 1 evaluation; never tune on this split.
+  outcome: explosion
+  eval_seeds: [2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019]

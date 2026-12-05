@@ -1,0 +1,51 @@
+{
+  "feasible_target_0_04": {
+    "baseline_rate": 0.1162,
+    "target_rate": 0.04,
+    "evaluated_count": 48,
+    "recommendation": {
+      "changes": {
+        "feed_rate": 0.5
+      },
+      "estimated_outcome_rate": 0.015499999999999996,
+      "confidence_interval": [
+        0.0033333333333333335,
+        0.03683333333333332
+      ],
+      "relative_change": 0.06000000000000005,
+      "meets_target": true
+    },
+    "message": "Smallest feasible candidate found within the evaluated discrete search space (not a continuous global optimum)."
+  },
+  "infeasible_bounded_target_0_001": {
+    "baseline_rate": 0.1162,
+    "target_rate": 0.001,
+    "evaluated_count": 2,
+    "recommendation": null,
+    "message": "No feasible candidate found within the evaluated discrete search space; expand operational ranges or revise the target."
+  },
+  "bounded_pairwise_target_0_005": {
+    "baseline_rate": 0.1162,
+    "target_rate": 0.005,
+    "evaluated_count": 13,
+    "recommendation": {
+      "changes": {
+        "cleaning_frequency": 0.75,
+        "fan_maintenance": 0.85
+      },
+      "estimated_outcome_rate": 0.004333333333333333,
+      "confidence_interval": [
+        0.0,
+        0.013333333333333334
+      ],
+      "relative_change": 0.3999999999999999,
+      "meets_target": true
+    },
+    "message": "Smallest feasible candidate found within the evaluated discrete search space (not a continuous global optimum)."
+  },
+  "correlation_trap_checks": {
+    "baseline_rate": 0.1162,
+    "do_vibration_0_rate": 0.1162,
+    "do_temp_alarm_0_rate": 0.1162
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "train_seed": 100,
+  "test_seed": 1050,
+  "onset_time": 400,
+  "pre_onset_explosion_rate": 0.13,
+  "post_onset_explosion_rate": 0.995,
+  "rf_pre_mean_predicted_prob": 0.161,
+  "rf_post_mean_predicted_prob": 0.7549,
+  "rf_post_calibration_gap": -0.2401,
+  "rf_post_brier_score": 0.0639,
+  "rf_post_high_conf_fraction": 0.305,
+  "rf_post_high_conf_error_rate": 0.0,
+  "rolling_shift_detected": true,
+  "detection_delay_steps": 149,
+  "pre_onset_false_alerts": 0,
+  "max_post_distribution_shift_z": 10.56
+}

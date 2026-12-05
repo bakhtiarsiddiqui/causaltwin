@@ -1,0 +1,17 @@
+{
+  "version": "v3",
+  "method": "PCMCI+ (ParCorr, fdr_bh)",
+  "seed": 2001,
+  "n_steps": 800,
+  "original_total_edges": 21,
+  "original_lagged_edges": 12,
+  "original_contemp_edges": 9,
+  "original_f1": 0.9333,
+  "row_shuffled_total_edges": 13,
+  "row_shuffled_lagged_edges": 0,
+  "row_shuffled_contemp_edges": 13,
+  "col_shuffled_total_edges": 0,
+  "col_shuffled_undirected_edges": 0,
+  "temporal_null_passed": true,
+  "full_null_passed": true
+}

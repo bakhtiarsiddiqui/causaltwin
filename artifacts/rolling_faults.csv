@@ -1,0 +1,6 @@
+scenario,seed,onset_time,n_windows,detected,detection_delay_steps,false_alerts,max_distribution_shift_z,max_jaccard_distance
+clean_baseline,1005,,6,False,,0,0.48,0.294
+fan_degradation_failure,1005,400.0,6,True,149.0,0,7.978,0.294
+skipped_cleaning,1005,400.0,6,True,149.0,0,4.786,0.294
+feed_rate_surge,1005,400.0,6,True,149.0,0,2.407,0.222
+sensor_drift,1005,400.0,6,True,149.0,0,9.744,0.312
