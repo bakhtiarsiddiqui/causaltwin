@@ -37,6 +37,7 @@ def test_pipeline_discovery_recovers_structure_and_lags():
 def test_null_tests_collapse_spurious_edges():
     data = simulate_observational_data(seed=1001, n_steps=600).data
     row_shuf = data.sample(frac=1.0, random_state=1001).reset_index(drop=True)
+    row_shuf["time"] = np.arange(len(row_shuf))
     row_res = discover_graph(row_shuf, bootstrap_runs=0)
     assert len(row_res.lagged_edges) <= 1
 

@@ -45,7 +45,11 @@ class CausalMechanismTwin:
     mechanisms: dict[str, DynamicNodeMechanism]
     max_lag: int
     initial_means: dict[str, float]
+    # Original input edges passed to fit_causal_twin (preserved unmodified).
     graph_edges: set[tuple[str, str]] = field(default_factory=set)
+    # Actual edges retained in fitted mechanisms after cycle resolution / column checks.
+    effective_edges: set[tuple[str, str]] = field(default_factory=set)
+    assumptions: dict[str, object] = field(default_factory=dict)
 
 
 def fit_mechanism(data: pd.DataFrame, target: str, parents: list[str]) -> MechanismModel:
@@ -59,6 +63,71 @@ def _node_bounds(node: str) -> tuple[float, float] | None:
     return (0.0, 1.0)
 
 
+_VALID_IMPUTATION_POLICIES: tuple[str, ...] = (
+    "causal_ffill_drop_leading",
+    "causal_ffill_zero",
+    "drop_missing",
+)
+
+
+def _validate_episode_timestamps(df: pd.DataFrame, time_col: str | None, label: str) -> None:
+    """Validate strictly increasing non-missing timestamps when ``time_col`` is present."""
+    if not time_col or time_col not in df.columns:
+        return
+    times = df[time_col]
+    if times.isna().any():
+        raise ValueError(f"Episode {label!r} contains missing values in time column {time_col!r}.")
+    vals = times.to_numpy()
+    if len(vals) <= 1:
+        return
+    diffs = np.diff(vals)
+    if np.any(diffs == 0):
+        raise ValueError(
+            f"Episode {label!r} contains duplicate timestamps in {time_col!r}; timestamps must be strictly increasing."
+        )
+    if np.any(diffs < 0):
+        raise ValueError(
+            f"Episode {label!r} has out-of-order timestamps in {time_col!r}; chronological ordering is required."
+        )
+
+
+def _split_clean_episodes(
+    data: pd.DataFrame,
+    episode_col: str | None,
+    time_col: str | None,
+    imputation_policy: str,
+) -> list[pd.DataFrame]:
+    """Partition mechanism training data into per-episode numeric frames using causal imputation."""
+    if imputation_policy not in _VALID_IMPUTATION_POLICIES:
+        raise ValueError(
+            f"Unsupported imputation_policy {imputation_policy!r}; expected one of {_VALID_IMPUTATION_POLICIES}."
+        )
+    drop_cols = ["hazard_index"]
+    if time_col:
+        drop_cols.append(time_col)
+    if episode_col:
+        drop_cols.append(episode_col)
+
+    def _clean_frame(df: pd.DataFrame, ep_label: str) -> pd.DataFrame:
+        _validate_episode_timestamps(df, time_col, ep_label)
+        cleaned = df.select_dtypes("number").drop(columns=drop_cols, errors="ignore")
+        cleaned = cleaned[[col for col in cleaned.columns if not col.startswith("event_")]]
+        if imputation_policy == "causal_ffill_drop_leading":
+            return cleaned.ffill()
+        if imputation_policy == "causal_ffill_zero":
+            return cleaned.ffill().fillna(0.0)
+        return cleaned
+
+    if episode_col and episode_col in data.columns:
+        if data[episode_col].isna().any():
+            n_miss = int(data[episode_col].isna().sum())
+            raise ValueError(
+                f"Episode column {episode_col!r} contains {n_miss} missing identifier(s); cannot silently discard rows."
+            )
+        return [_clean_frame(group, str(ep_id)) for ep_id, group in data.groupby(episode_col, sort=False)]
+    return [_clean_frame(data, "single")]
+
+
 def fit_causal_twin(
     data: pd.DataFrame,
     edges: set[tuple[str, str]],
@@ -67,51 +136,96 @@ def fit_causal_twin(
     include_self_lag: bool = True,
     max_lag: int = 1,
     nonlinear: bool = True,
+    episode_col: str | None = "simulation",
+    time_col: str | None = "time",
+    imputation_policy: str = "causal_ffill_drop_leading",
 ) -> CausalMechanismTwin:
-    """Fit per-node dynamic mechanisms along the causal graph's contemporaneous DAG order."""
+    """Fit per-node dynamic mechanisms along the causal graph's contemporaneous DAG order.
+
+    Constructs lagged design matrices strictly within each validated episode using a
+    causal-only imputation policy (no backward-fill from future steps), preserves all
+    valid discovered lags, and keeps ``graph_edges`` distinct from ``effective_edges``.
+    """
     lags_by_edge = lags_by_edge or {}
-    clean = data.select_dtypes("number").drop(columns=["time", "simulation", "hazard_index"], errors="ignore")
-    clean = clean[[col for col in clean.columns if not col.startswith("event_")]]
-    clean = clean.ffill().bfill()
-    nodes = tuple(clean.columns)
+    original_edges = set(edges)
+    episodes = _split_clean_episodes(data, episode_col, time_col, imputation_policy)
+    if not episodes:
+        raise ValueError("No numeric observations available to fit causal twin.")
+    nodes = tuple(episodes[0].columns)
 
     contemp_dag = nx.DiGraph()
     contemp_dag.add_nodes_from(nodes)
     parents_by_node: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    max_discovered_lag = 0
+    preserved_multi_lags: list[str] = []
+    ignored_edges: list[dict[str, object]] = []
 
-    for src, dst in sorted(edges):
-        if src not in clean.columns or dst not in clean.columns or src == dst:
+    for src, dst in sorted(original_edges):
+        if src == dst:
+            ignored_edges.append({"edge": (src, dst), "reason": "self_link_excluded"})
             continue
-        lag_val = lags_by_edge.get((src, dst), 0)
-        lag = min(lag_val) if isinstance(lag_val, (tuple, list, set)) else int(lag_val)
-        lag = max(0, min(lag, max_lag))
-        parents_by_node[dst].append((src, lag))
-        if lag == 0:
-            contemp_dag.add_edge(src, dst)
+        if src not in nodes or dst not in nodes:
+            ignored_edges.append({"edge": (src, dst), "reason": "node_missing_from_observations"})
+            continue
+        raw_lag = lags_by_edge.get((src, dst), 0)
+        if isinstance(raw_lag, (tuple, list, set)):
+            lag_list = sorted({max(0, int(val)) for val in raw_lag}) or [0]
+        else:
+            lag_list = [max(0, int(raw_lag))]
+        if len(lag_list) > 1 or max(lag_list) > 1:
+            preserved_multi_lags.append(f"{src}->{dst}:{lag_list}")
+        for lag in lag_list:
+            max_discovered_lag = max(max_discovered_lag, lag)
+            parents_by_node[dst].append((src, lag))
+            if lag == 0:
+                contemp_dag.add_edge(src, dst)
 
+    cycle_resolutions: list[dict[str, object]] = []
     while not nx.is_directed_acyclic_graph(contemp_dag):
         cycle = nx.find_cycle(contemp_dag)
         u, v = cycle[-1][0], cycle[-1][1]
         contemp_dag.remove_edge(u, v)
-        parents_by_node[v] = [(src, 1 if src == u and lag == 0 else lag) for src, lag in parents_by_node[v]]
+        parents_by_node[v] = [(src, lag) for src, lag in parents_by_node[v] if not (src == u and lag == 0)]
+        cycle_resolutions.append({
+            "removed_contemporaneous_edge": (u, v),
+            "lag": 0,
+            "reason": "Contemporaneous cycle broken for sequential topological rollout without fabricating a lagged edge.",
+        })
 
     topo_order = tuple(nx.topological_sort(contemp_dag))
+    effective_edges: set[tuple[str, str]] = {
+        (src, dst)
+        for dst in nodes
+        for src, _ in parents_by_node[dst]
+    }
     mechanisms: dict[str, DynamicNodeMechanism] = {}
 
-    effective_max_lag = max(max_lag, 1 if include_self_lag else 0)
+    effective_max_lag = max(max_lag, max_discovered_lag, 1 if include_self_lag else 0)
+    valid_episodes = [ep for ep in episodes if len(ep) > effective_max_lag]
+    if not valid_episodes:
+        raise ValueError(
+            f"All episodes have length <= effective_max_lag ({effective_max_lag}); cannot construct lagged features."
+        )
+
+    dropped_missing_samples: dict[str, int] = {}
     for node in nodes:
         specs = list(dict.fromkeys(parents_by_node[node]))
         if include_self_lag and (node, 1) not in specs and node != OUTCOME:
             specs.append((node, 1))
         specs_tuple = tuple(specs)
 
-        y_all = clean[node].iloc[effective_max_lag:].to_numpy(dtype=float)
-        is_binary = node == OUTCOME or set(np.unique(y_all)).issubset({0.0, 1.0})
+        y_parts = [ep[node].iloc[effective_max_lag:].to_numpy(dtype=float) for ep in valid_episodes]
+        y_all = np.concatenate(y_parts)
+        is_binary = node == OUTCOME or set(np.unique(y_all[~np.isnan(y_all)])).issubset({0.0, 1.0})
         bounds = None if is_binary else _node_bounds(node)
 
         if not specs_tuple:
-            mean_val = float(np.mean(y_all))
-            std_val = float(np.std(y_all))
+            valid_y = y_all[~np.isnan(y_all)]
+            if len(valid_y) == 0:
+                raise ValueError(f"Node {node!r} has no valid non-missing observations after causal imputation.")
+            dropped_missing_samples[node] = int(np.isnan(y_all).sum())
+            mean_val = float(np.mean(valid_y))
+            std_val = float(np.std(valid_y))
             mechanisms[node] = DynamicNodeMechanism(
                 target=node,
                 feature_specs=(),
@@ -123,12 +237,26 @@ def fit_causal_twin(
             )
             continue
 
-        cols_X = []
-        for parent, lag in specs_tuple:
-            start = effective_max_lag - lag
-            end = len(clean) - lag
-            cols_X.append(clean[parent].iloc[start:end].to_numpy(dtype=float))
-        X = np.column_stack(cols_X)
+        X_parts = []
+        for ep in valid_episodes:
+            cols_X = []
+            for parent, lag in specs_tuple:
+                start = effective_max_lag - lag
+                end = len(ep) - lag
+                cols_X.append(ep[parent].iloc[start:end].to_numpy(dtype=float))
+            X_parts.append(np.column_stack(cols_X))
+        X = np.vstack(X_parts)
+
+        valid_mask = (~np.isnan(y_all)) & (~np.isnan(X).any(axis=1))
+        dropped_count = int((~valid_mask).sum())
+        if dropped_count > 0:
+            dropped_missing_samples[node] = dropped_count
+        X = X[valid_mask]
+        y_all = y_all[valid_mask]
+        if len(y_all) == 0:
+            raise ValueError(
+                f"Node {node!r} has no complete lagged samples under imputation policy {imputation_policy!r}."
+            )
 
         if is_binary:
             unique_classes = np.unique(y_all)
@@ -184,14 +312,29 @@ def fit_causal_twin(
                 bounds=bounds,
             )
 
-    initial_means = {col: float(clean[col].mean()) for col in nodes}
+    combined_clean = pd.concat(valid_episodes, ignore_index=True)
+    initial_means = {col: float(combined_clean[col].dropna().mean()) for col in nodes}
     return CausalMechanismTwin(
         nodes=nodes,
         topo_order=topo_order,
         mechanisms=mechanisms,
         max_lag=effective_max_lag,
         initial_means=initial_means,
-        graph_edges=set(edges),
+        graph_edges=original_edges,
+        effective_edges=effective_edges,
+        assumptions={
+            "episode_aware": True,
+            "episode_col": episode_col if (episode_col and episode_col in data.columns) else None,
+            "time_col": time_col if (time_col and time_col in data.columns) else None,
+            "n_episodes": len(valid_episodes),
+            "imputation_policy": imputation_policy,
+            "imputation_uses_future": False,
+            "dropped_missing_samples_by_node": dropped_missing_samples,
+            "max_lag_used": effective_max_lag,
+            "preserved_multi_lags": preserved_multi_lags,
+            "ignored_edges": ignored_edges,
+            "cycle_resolutions": cycle_resolutions,
+        },
     )
 
 

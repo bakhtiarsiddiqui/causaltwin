@@ -29,7 +29,7 @@ from .evaluation import score_graph
 from .events import event_rows
 from .interventions import estimate_effect, evaluate_intervention_accuracy
 from .mechanisms import fit_causal_twin, rollout_twin_intervention
-from .recommender import find_minimum_effective
+from .recommender import apply_terminal_outcome_constraint, find_minimum_effective
 
 
 def noise_sweep(
@@ -81,6 +81,7 @@ def null_test(*, seed: int = 1001, n_steps: int = 800) -> dict[str, object]:
 
     # 1. Temporal-order row permutation (preserves lag=0, destroys lag >= 1)
     row_shuffled = data.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+    row_shuffled["time"] = np.arange(len(row_shuffled))
     row_null = discover_graph(row_shuffled, bootstrap_runs=0)
     row_metrics = score_graph(row_null.edges, set(TRUE_EDGES))
 
@@ -96,7 +97,9 @@ def null_test(*, seed: int = 1001, n_steps: int = 800) -> dict[str, object]:
     # Frozen v1 diagnostic comparison (reproduces original v1 failure cleanly)
     v1_data = simulate_observational_data(seed=17, n_steps=800, config=SimulatorConfig(version="v1")).data
     v1_orig = discover_graph(v1_data, tau_min=1, fdr_method="none", bootstrap_runs=0)
-    v1_shuf = discover_graph(v1_data.sample(frac=1.0, random_state=17).reset_index(drop=True), tau_min=1, fdr_method="none", bootstrap_runs=0)
+    v1_shuf_df = v1_data.sample(frac=1.0, random_state=17).reset_index(drop=True)
+    v1_shuf_df["time"] = np.arange(len(v1_shuf_df))
+    v1_shuf = discover_graph(v1_shuf_df, tau_min=1, fdr_method="none", bootstrap_runs=0)
 
     temporal_null_passed = len(row_null.lagged_edges) <= 1 and len(row_null.lagged_edges) < max(1, len(original.lagged_edges) // 3)
     full_null_passed = len(col_null.edges) <= 1 and len(col_null.undirected_edges) <= 1
@@ -421,16 +424,8 @@ def intervention_and_optimizer_benchmark(*, train_seed: int = 100, eval_seed: in
         seed=eval_seed,
     )
 
-    # 2. Discovered + terminal-outcome sink orientation for undirected X o-o explosion
-    oriented_edges = set(discovered.edges)
-    oriented_lags = dict(discovered.lags_by_edge)
-    for u, v in discovered.undirected_edges:
-        if v == "explosion":
-            oriented_edges.add((u, "explosion"))
-            oriented_lags[(u, "explosion")] = (0,)
-        elif u == "explosion":
-            oriented_edges.add((v, "explosion"))
-            oriented_lags[(v, "explosion")] = (0,)
+    # 2. Discovered + explicit terminal-outcome sink domain constraint (audit trail kept separate)
+    oriented_edges, oriented_lags, _ = apply_terminal_outcome_constraint(discovered, outcome="explosion")
     sink_summary, sink_df = evaluate_intervention_accuracy(
         obs,
         oriented_edges,
@@ -492,6 +487,12 @@ def intervention_and_optimizer_benchmark(*, train_seed: int = 100, eval_seed: in
                 "baseline_rate": round(feasible_res.baseline_rate, 4),
                 "target_rate": feasible_res.target_rate,
                 "evaluated_count": feasible_res.evaluated_count,
+                "candidate_ordering": feasible_res.candidate_ordering,
+                "selected_twin_rank": feasible_res.selected_twin_rank,
+                "selection_rationale": feasible_res.selection_rationale,
+                "domain_oriented_edges": [list(edge) for edge in feasible_res.domain_oriented_edges],
+                "orientation_conflicts": list(feasible_res.orientation_conflicts),
+                "calibration": asdict(feasible_res.calibration) if feasible_res.calibration else None,
                 "recommendation": asdict(feasible_res.recommendation) if feasible_res.recommendation else None,
                 "message": feasible_res.message,
             },
@@ -499,6 +500,10 @@ def intervention_and_optimizer_benchmark(*, train_seed: int = 100, eval_seed: in
                 "baseline_rate": round(strict_res.baseline_rate, 4),
                 "target_rate": strict_res.target_rate,
                 "evaluated_count": strict_res.evaluated_count,
+                "candidate_ordering": strict_res.candidate_ordering,
+                "selected_twin_rank": strict_res.selected_twin_rank,
+                "selection_rationale": strict_res.selection_rationale,
+                "calibration": asdict(strict_res.calibration) if strict_res.calibration else None,
                 "recommendation": asdict(strict_res.recommendation) if strict_res.recommendation else None,
                 "message": strict_res.message,
             },
@@ -506,6 +511,12 @@ def intervention_and_optimizer_benchmark(*, train_seed: int = 100, eval_seed: in
                 "baseline_rate": round(pair_res.baseline_rate, 4),
                 "target_rate": pair_res.target_rate,
                 "evaluated_count": pair_res.evaluated_count,
+                "candidate_ordering": pair_res.candidate_ordering,
+                "selected_twin_rank": pair_res.selected_twin_rank,
+                "selection_rationale": pair_res.selection_rationale,
+                "domain_oriented_edges": [list(edge) for edge in pair_res.domain_oriented_edges],
+                "orientation_conflicts": list(pair_res.orientation_conflicts),
+                "calibration": asdict(pair_res.calibration) if pair_res.calibration else None,
                 "recommendation": asdict(pair_res.recommendation) if pair_res.recommendation else None,
                 "message": pair_res.message,
             },
@@ -519,15 +530,7 @@ def intervention_and_optimizer_benchmark(*, train_seed: int = 100, eval_seed: in
 
 
 def _orient_outcome_sink(discovered) -> tuple[set[tuple[str, str]], dict[tuple[str, str], tuple[int, ...]]]:
-    edges = set(discovered.edges)
-    lags = dict(discovered.lags_by_edge)
-    for u, v in discovered.undirected_edges:
-        if v == "explosion":
-            edges.add((u, "explosion"))
-            lags[(u, "explosion")] = (0,)
-        elif u == "explosion":
-            edges.add((v, "explosion"))
-            lags[(v, "explosion")] = (0,)
+    edges, lags, _ = apply_terminal_outcome_constraint(discovered, outcome="explosion")
     return edges, lags
 
 
@@ -644,11 +647,11 @@ def v2_vs_v3_comparison(
             "bootstrap_mean_stability": round(mean_stability, 4),
             "twin_sink_mae": round(sink_sum.mae, 4),
             "twin_sink_rmse": round(sink_sum.rmse, 4),
-            "twin_sink_ci_coverage": round(sink_sum.ci_coverage, 4),
+            "twin_sink_traj_containment": round(sink_sum.trajectory_interval_containment, 4),
             "twin_sink_direction_acc": round(sink_sum.direction_accuracy, 4),
             "twin_truth_mae": round(truth_sum.mae, 4),
             "twin_truth_rmse": round(truth_sum.rmse, 4),
-            "twin_truth_ci_coverage": round(truth_sum.ci_coverage, 4),
+            "twin_truth_traj_containment": round(truth_sum.trajectory_interval_containment, 4),
             "missing_and_drift_f1": round(dq_m.f1, 4),
             "missing_and_drift_shd": dq_m.shd,
             "high_noise_0_10_f1": round(noise_m.f1, 4),
@@ -740,7 +743,7 @@ def v3_ablation_study(
         abs_errs = []
         red_errs = []
         dir_matches = []
-        covered = []
+        in_traj_interval = []
         for idx, spec in enumerate(test_interventions):
             pred_rate, pred_ci, _, _ = rollout_twin_intervention(twin, spec, n_simulations=25, n_steps=350, seed=eval_seed)
             true_int = true_targets[idx]
@@ -752,7 +755,7 @@ def v3_ablation_study(
                 dir_matches.append(abs(pred_red) < 0.015)
             else:
                 dir_matches.append(np.sign(pred_red) == np.sign(true_red))
-            covered.append(bool(pred_ci[0] <= true_int.outcome_rate <= pred_ci[1]))
+            in_traj_interval.append(bool(pred_ci[0] <= true_int.outcome_rate <= pred_ci[1]))
 
         # Observational explosion Brier score on held-out eval data using RF with/without ablated vars
         eval_sub = obs_eval_full.drop(columns=list(dropped), errors="ignore")
@@ -770,7 +773,7 @@ def v3_ablation_study(
             "twin_do_rmse": round(float(np.sqrt(np.mean(np.square(abs_errs)))), 4),
             "twin_risk_reduction_mae": round(float(np.mean(red_errs)), 4),
             "twin_direction_accuracy": round(float(np.mean(dir_matches)), 4),
-            "twin_ci_coverage": round(float(np.mean(covered)), 4),
+            "twin_traj_containment": round(float(np.mean(in_traj_interval)), 4),
             "rf_eval_brier_score": round(obs_brier, 4),
         }
 
@@ -786,6 +789,7 @@ def v3_null_test(*, seed: int = 2001, n_steps: int = 800) -> dict[str, object]:
     orig_m = score_graph(original.edges, truth)
 
     row_shuf = data.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+    row_shuf["time"] = np.arange(len(row_shuf))
     row_null = discover_graph(row_shuf, bootstrap_runs=0)
 
     rng = np.random.default_rng(seed)

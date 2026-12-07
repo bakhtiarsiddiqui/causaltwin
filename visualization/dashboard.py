@@ -12,9 +12,15 @@ from engine.discovery import discover_graph
 from engine.dynamics import compare_windows, rolling_discovery
 from engine.evaluation import score_graph
 from engine.events import event_rows
-from engine.interventions import compare_to_baseline
+from engine.interventions import compare_paired_interventions, compare_to_baseline
 from engine.mechanisms import fit_causal_twin, rollout_twin_intervention
-from engine.recommender import recommend
+from engine.recommender import (
+    DEFAULT_CALIBRATION_MAE_THRESHOLD,
+    DEFAULT_CALIBRATION_REDUCTION_MAE_THRESHOLD,
+    apply_terminal_outcome_constraint,
+    recommend,
+    summarize_twin_calibration,
+)
 from simulator.core import SimulatorConfig, simulate_observational_data
 from simulator.ground_truth import (
     CONTROLLABLES,
@@ -203,8 +209,15 @@ def render_dashboard(st) -> None:
                 for u, v in sorted(discovered.edges)
             ]
             st.dataframe(edge_rows, use_container_width=True)
+            _, _, graph_orientation_audit = apply_terminal_outcome_constraint(discovered, outcome="explosion")
             if discovered.undirected_edges:
-                st.caption(f"Unoriented Markov-equivalent contemporaneous links: {sorted(discovered.undirected_edges)}")
+                st.caption(f"Unoriented Markov-equivalent contemporaneous links (PCMCI+): {sorted(discovered.undirected_edges)}")
+            if graph_orientation_audit.domain_oriented_edges or graph_orientation_audit.conflicts:
+                st.caption(
+                    "Domain-constrained terminal-outcome orientations (explicit constraint, NOT PCMCI+ discovery): "
+                    f"{[(u, v) for u, v in graph_orientation_audit.domain_oriented_edges]} | "
+                    f"conflicts/cycle rejections: {list(graph_orientation_audit.conflicts)}"
+                )
         with col_right:
             st.subheader("Predictive baseline (association only)")
             st.caption(
@@ -229,20 +242,69 @@ def render_dashboard(st) -> None:
             selected, n_simulations=20, n_steps=350, seed=int(seed), config=sim_config
         )
         twin = fit_causal_twin(data, discovered.edges, discovered.lags_by_edge)
-        twin_rate, twin_ci, _, _ = rollout_twin_intervention(twin, selected, n_simulations=15, n_steps=350, seed=int(seed))
+        twin_base_rate, _, _, _ = rollout_twin_intervention(twin, {}, n_simulations=15, n_steps=350, seed=int(seed) + 500)
+        twin_rate, twin_ci, _, _ = rollout_twin_intervention(twin, selected, n_simulations=15, n_steps=350, seed=int(seed) + 500)
+        whatif_rate_err = abs(twin_rate - proposed.outcome_rate)
+        whatif_red_err = abs((twin_base_rate - twin_rate) - paired_whatif.mean_risk_reduction)
+        whatif_cal_status = (
+            "within_threshold"
+            if (
+                whatif_rate_err <= DEFAULT_CALIBRATION_MAE_THRESHOLD
+                and whatif_red_err <= DEFAULT_CALIBRATION_REDUCTION_MAE_THRESHOLD
+            )
+            else "calibration_insufficient"
+        )
 
+        paired_whatif = compare_paired_interventions(
+            baseline_effect,
+            proposed,
+            paired=True,
+        )
+        base_se_label = (
+            f"mean SE ±{baseline_effect.mean_standard_error:.3f}"
+            if baseline_effect.mean_standard_error is not None
+            else "mean SE unavailable (<2 samples)"
+        )
+        paired_se_label = (
+            f"SE ±{paired_whatif.mean_reduction_se:.3f}"
+            if paired_whatif.mean_reduction_se is not None
+            else "SE unavailable (<2 samples)"
+        )
+        paired_ci_label = (
+            f"[{paired_whatif.mean_reduction_ci[0]:+.4f}, {paired_whatif.mean_reduction_ci[1]:+.4f}]"
+            if paired_whatif.mean_reduction_ci is not None
+            else "unavailable (<2 samples)"
+        )
         col_a, col_b, col_c = st.columns(3)
-        col_a.metric("Simulator baseline rate", f"{baseline_effect.outcome_rate:.3f}")
+        col_a.metric(
+            "Simulator baseline mean rate",
+            f"{baseline_effect.outcome_rate:.3f}",
+            f"{base_se_label} (n={len(baseline_effect.samples)})",
+        )
         col_b.metric(
-            "Simulator do() rate",
+            "Simulator do() mean rate",
             f"{proposed.outcome_rate:.3f}",
-            f"95% CI [{proposed.confidence_interval[0]:.3f}, {proposed.confidence_interval[1]:.3f}]",
+            f"paired diff {paired_whatif.mean_risk_reduction:+.3f} ({paired_se_label})",
         )
         col_c.metric(
-            "Learned causal twin prediction",
+            "Learned causal twin mean rate",
             f"{twin_rate:.3f}",
-            f"95% CI [{twin_ci[0]:.3f}, {twin_ci[1]:.3f}]",
+            f"95% twin traj quantile [{twin_ci[0]:.3f}, {twin_ci[1]:.3f}] (excludes graph/fit uncertainty)",
         )
+        st.caption(
+            f"Paired comparison 95% CI for mean risk reduction: {paired_ci_label} "
+            f"({paired_whatif.uncertainty_method}, n_samples={paired_whatif.n_evaluation_seeds}, "
+            f"seeds={list(paired_whatif.evaluation_seeds)}). Note: validation uses the synthetic simulator, not real-world plant data."
+        )
+        st.caption(
+            f"Learned-twin prediction error vs synthetic simulator: abs_rate_error={whatif_rate_err:.4f}, "
+            f"abs_reduction_error={whatif_red_err:.4f} | calibration_status={whatif_cal_status}"
+        )
+        if whatif_cal_status == "calibration_insufficient":
+            st.warning(
+                f"Twin what-if calibration quality is `calibration_insufficient` (abs_rate_error={whatif_rate_err:.4f}, "
+                f"abs_reduction_error={whatif_red_err:.4f}; thresholds={DEFAULT_CALIBRATION_MAE_THRESHOLD:.2f})."
+            )
         base_down = baseline_effect.downstream_means.copy()
         prop_down = proposed.downstream_means.copy()
         if "dust_concentration" in base_down.index:
@@ -252,40 +314,132 @@ def render_dashboard(st) -> None:
 
     with recommendations_tab:
         target = st.slider("Target simulated incident rate", 0.0, 0.30, 0.04, 0.01)
-        candidates = recommend(CONTROLLABLES, target_rate=target, n_simulations=12, n_steps=300, seed=int(seed), config=sim_config)
-        feasible = next((item for item in candidates if item.meets_target), None)
-        if feasible:
-            st.success("Smallest feasible candidate found within the evaluated discrete search space (not a continuous global optimum).")
+        validation_seed = int(seed) + 100
+        candidates = recommend(
+            CONTROLLABLES,
+            target_rate=target,
+            n_simulations=12,
+            n_steps=300,
+            seed=validation_seed,
+            config=sim_config,
+            observational_data=data,
+            discovery_result=discovered,
+        )
+        feasible = min(
+            (item for item in candidates if item.meets_target),
+            key=lambda item: (item.relative_change, item.estimated_outcome_rate, item.twin_rank or 0),
+            default=None,
+        )
+        cal_summary = summarize_twin_calibration(candidates)
+        if not candidates:
+            st.warning(
+                "Causal recommendations abstained: insufficient causal discovery evidence "
+                f"(method={discovered.method}) or missing outcome mechanism."
+            )
+        elif feasible:
+            st.success(
+                "Smallest feasible candidate selected from learned-twin ranking via independent "
+                "synthetic-simulator CRN validation within the discrete search space "
+                "(synthetic validation only, not real-world validation or a continuous global optimum)."
+            )
         else:
-            st.warning("No feasible candidate found within the evaluated discrete search space; expand operational ranges or revise the target.")
+            st.warning(
+                "No feasible candidate passed independent synthetic-simulator validation within the evaluated discrete search space; "
+                "expand operational ranges or revise the target."
+            )
+        if candidates and (cal_summary.calibration_status == "calibration_insufficient" or (feasible and feasible.calibration_status == "calibration_insufficient")):
+            st.warning(
+                f"Twin calibration status: `{cal_summary.calibration_status}` "
+                f"(MAE rate error={cal_summary.mae_rate_error:.4f}, "
+                f"MAE reduction error={cal_summary.mae_reduction_error:.4f}, "
+                f"thresholds=({cal_summary.calibration_mae_threshold:.2f}, {cal_summary.reduction_mae_threshold:.2f})). "
+                "Directional synthetic-simulator benefit does not imply accurate learned-twin calibration."
+            )
+        ref_item = feasible or (candidates[0] if candidates else None)
         summary = {
             "scenario_version": version,
-            "baseline risk": round(baseline_effect.outcome_rate, 4),
+            "discovery_method": discovered.method,
+            "candidate_ordering": "learned_twin_rank",
+            "domain_oriented_outcome_edges (constraint, not discovered)": [
+                f"{u} -> {v}" for u, v in (ref_item.domain_oriented_edges if ref_item else ())
+            ],
+            "synthetic_baseline_risk (simulator, validation seed)": round(candidates[0].simulator_baseline_rate, 4)
+            if candidates and candidates[0].simulator_baseline_rate is not None
+            else round(baseline_effect.outcome_rate, 4),
+            "learned_twin_baseline_risk": round(candidates[0].twin_baseline_rate, 4)
+            if candidates and candidates[0].twin_baseline_rate is not None
+            else None,
+            "calibration_status": cal_summary.calibration_status,
+            "calibration_mae_rate_error": round(cal_summary.mae_rate_error, 4)
+            if cal_summary.mae_rate_error is not None
+            else None,
+            "calibration_mae_reduction_error": round(cal_summary.mae_reduction_error, 4)
+            if cal_summary.mae_reduction_error is not None
+            else None,
             "target": target,
+            "evaluation_sample_count": ref_item.n_evaluation_seeds if ref_item else 0,
+            "evaluation_seeds": list(ref_item.evaluation_seeds) if ref_item else [],
             "evaluated discrete candidates": len(candidates),
         }
         if feasible:
             summary.update({
                 "smallest evaluated feasible adjustment": feasible.changes,
-                "simulator-verified risk": round(feasible.estimated_outcome_rate, 4),
+                "learned_twin_rank": feasible.twin_rank,
+                "learned-twin predicted risk": round(feasible.twin_predicted_rate, 4)
+                if feasible.twin_predicted_rate is not None
+                else None,
+                "synthetic-simulator validated risk": round(feasible.estimated_outcome_rate, 4),
+                "prediction error (abs)": round(feasible.prediction_error, 4)
+                if feasible.prediction_error is not None
+                else None,
+                "paired CRN risk reduction": round(feasible.simulator_risk_reduction, 4)
+                if feasible.simulator_risk_reduction is not None
+                else None,
+                "paired reduction mean SE": round(feasible.paired_reduction_se, 4)
+                if feasible.paired_reduction_se is not None
+                else "unavailable (<2 samples)",
+                "95% paired reduction CI": tuple(round(value, 4) for value in feasible.paired_reduction_ci)
+                if feasible.paired_reduction_ci is not None
+                else "unavailable (<2 samples)",
+                "validation_status": feasible.validation_status,
+                "selected_calibration_status": feasible.calibration_status,
                 "movement / cost proxy": round(feasible.relative_change, 3),
-                "95% rollout interval": tuple(round(value, 4) for value in feasible.confidence_interval),
+                "95% trajectory quantile interval": tuple(round(value, 4) for value in feasible.confidence_interval),
             })
         st.json(summary)
-        st.plotly_chart(recommendation_chart(candidates[:20]), use_container_width=True)
-        st.dataframe(
-            [
-                {
-                    "changes": item.changes,
-                    "incident rate": round(item.estimated_outcome_rate, 4),
-                    "95% interval": tuple(round(value, 4) for value in item.confidence_interval),
-                    "cost proxy": item.relative_change,
-                    "target met": item.meets_target,
-                }
-                for item in candidates
-            ],
-            use_container_width=True,
-        )
+        if candidates:
+            st.plotly_chart(recommendation_chart(candidates[:20]), use_container_width=True)
+            st.dataframe(
+                [
+                    {
+                        "twin rank": item.twin_rank,
+                        "changes": item.changes,
+                        "twin predicted rate": round(item.twin_predicted_rate, 4)
+                        if item.twin_predicted_rate is not None
+                        else None,
+                        "simulator validated rate": round(item.estimated_outcome_rate, 4),
+                        "abs pred error": round(item.prediction_error, 4)
+                        if item.prediction_error is not None
+                        else None,
+                        "paired reduction": round(item.simulator_risk_reduction, 4)
+                        if item.simulator_risk_reduction is not None
+                        else None,
+                        "paired SE": round(item.paired_reduction_se, 4)
+                        if item.paired_reduction_se is not None
+                        else "unavailable",
+                        "95% paired reduction CI": tuple(round(value, 4) for value in item.paired_reduction_ci)
+                        if item.paired_reduction_ci is not None
+                        else "unavailable",
+                        "validation status": item.validation_status,
+                        "calibration status": item.calibration_status,
+                        "n eval samples": item.n_evaluation_seeds,
+                        "cost proxy": item.relative_change,
+                        "target met": item.meets_target,
+                    }
+                    for item in candidates
+                ],
+                use_container_width=True,
+            )
 
     with evidence_tab:
         st.subheader("Dynamic rolling-window monitoring")
@@ -352,7 +506,9 @@ def render_dashboard(st) -> None:
         st.subheader("Uncertainty and synthetic-data assumptions")
         st.markdown(
             "- All metrics and time series are synthetic (`powder_handling_v1`/`v2`/`v3`) and not validated against real industrial plant data.\n"
-            "- Edge stability is moving-block resample consistency, not the probability an edge is causal.\n"
-            "- Effect intervals describe repeated synthetic rollouts, not real-world safety guarantees.\n"
+            "- Edge stability is intra-episode block-resample consistency, not the probability an edge is causal.\n"
+            "- Trajectory quantile intervals (2.5th-97.5th pct across simulated rollouts) measure variation across trajectories, NOT confidence intervals for the expected mean risk.\n"
+            "- Mean uncertainty from finite Monte Carlo rollouts is reported separately via the standard error (`SE = std / sqrt(n_simulations)`).\n"
+            "- Learned-twin trajectory intervals do not include uncertainty from causal graph discovery or mechanism parameter estimation.\n"
             "- Observed common causes are assumed; hidden confounding and unseen operating regimes can invalidate estimates."
         )

@@ -1,0 +1,557 @@
+diff --git a/docs/COMPLIANCE.md b/docs/COMPLIANCE.md
+index a25a404..0cd5fa5 100644
+--- a/docs/COMPLIANCE.md
++++ b/docs/COMPLIANCE.md
+@@ -13,4 +13,4 @@
+ 
+ ## Honest Interpretation
+ 
+-All claims apply exclusively to the declared synthetic simulators (`v1`, `v2`, `v3`) and have not been validated on real industrial plant data.
++All claims apply exclusively to the declared synthetic simulators (`v1`, `v2`, `v3`) and have not been validated on real industrial plant data. Bootstrap stability reflects intra-episode block-resample consistency, not causal probability. Stored `confidence_interval` values represent empirical 2.5th–97.5th trajectory quantile intervals across simulated rollouts (trajectory variation), distinct from Monte Carlo mean standard error (`mean_standard_error`) and graph/mechanism estimation uncertainty.
+diff --git a/docs/EVALUATION_REPORT.md b/docs/EVALUATION_REPORT.md
+index c0d5ea1..587551a 100644
+--- a/docs/EVALUATION_REPORT.md
++++ b/docs/EVALUATION_REPORT.md
+@@ -83,4 +83,6 @@ Evaluated on identical V3 ground-truth `do()` targets (`eval_seed=2000`) and dis
+ - **Unoriented Markov-equivalence links**: Without terminal-outcome sink orientation, `ParCorr` can leave `dust_accumulation o-o explosion` or `dust_concentration o-o explosion` unoriented, degrading learned-twin `do()` accuracy (`MAE=0.0971` in V2 strict, `0.0231` vs `0.0116` in V3 sink vs truth).
+ - **High noise (`0.10`)**: V3 F1 drops to `0.4762` (`SHD=21`).
+ - **OOD calibration**: Under unseen compound regime shifts, RF under-predicts risk (`-0.209` V2, `-0.323` V3).
++- **Uncertainty interpretation**: `InterventionEstimate.confidence_interval` reports the empirical 2.5th–97.5th trajectory quantile interval across simulated rollouts (variation across trajectories), NOT a confidence interval for expected mean risk (quantified by `mean_standard_error`) and excluding graph/mechanism estimation uncertainty.
++- **Multi-episode discovery & mechanism assumptions**: Multi-episode inputs (`simulation` column) are isolated via Tigramite `analysis_mode="multiple"` and intra-episode block bootstrap; `fit_causal_twin` preserves multi-lag sets (`(0, 2)`, etc.) and breaks any noisy contemporaneous cycles transparently in `assumptions["cycle_resolutions"]` rather than fabricating lagged edges.
+ - **Unverified**: Real-plant physics, unobserved confounding, and nonlinear independence tests (`CMIknn`).
+diff --git a/engine/discovery.py b/engine/discovery.py
+index 5568674..4049ac3 100644
+--- a/engine/discovery.py
++++ b/engine/discovery.py
+@@ -44,16 +44,21 @@ def discover_graph(
+     fdr_method: str = "fdr_bh",
+     max_conds_dim: int | None = 4,
+     include_events: bool = False,
++    episode_col: str | None = "simulation",
+     bootstrap_runs: int = 0,
+     block_size: int = 25,
+     seed: int = 11,
+ ) -> DiscoveryResult:
+     """Discover directed contemporaneous and lagged edges using PCMCI+.
+ 
+-    Discovery is observational and remains an estimate. The caller must compare it
+-    against the simulator's declared graph and null tests before treating edges as validated.
++    When ``episode_col`` (default ``"simulation"``) identifies multiple independent
++    episodes, Tigramite's ``analysis_mode="multiple"`` and intra-episode block
++    sampling are used so lagged pairs and bootstrap blocks never cross episode
++    or block boundaries.
+     """
+-    dropped_meta = ["time", "simulation", "hazard_index"]
++    dropped_meta = ["time", "hazard_index"]
++    if episode_col:
++        dropped_meta.append(episode_col)
+     numeric = data.select_dtypes("number").drop(columns=dropped_meta, errors="ignore")
+     if not include_events:
+         numeric = numeric[[col for col in numeric.columns if not col.startswith("event_")]]
+@@ -64,28 +69,36 @@ def discover_graph(
+     numeric = numeric[kept_cols]
+     missing_fraction = float(numeric.isna().mean().mean()) if not numeric.empty else 0.0
+ 
+-    if len(numeric.columns) < 2 or len(numeric) <= tau_max + 2:
++    episodes = _split_episodes(data, kept_cols, episode_col)
++    valid_episodes = [ep for ep in episodes if len(ep) > tau_max + 2]
++    n_rows_total = sum(len(ep) for ep in episodes)
++
++    if len(kept_cols) < 2 or not valid_episodes:
+         return DiscoveryResult(
+             edges=set(),
+             method="PCMCI+ (ParCorr)",
+-            note="Insufficient non-constant variables or samples for causal discovery.",
++            note="Insufficient non-constant variables or episode samples for causal discovery.",
+             assumptions_checked={
+                 "tau_min": tau_min,
+                 "tau_max": tau_max,
+                 "alpha": alpha,
+                 "fdr_method": fdr_method,
+                 "max_conds_dim": max_conds_dim,
+-                "n_rows": len(numeric),
+-                "n_vars": len(numeric.columns),
++                "n_rows": n_rows_total,
++                "n_vars": len(kept_cols),
++                "n_episodes": len(episodes),
++                "episode_aware": True,
++                "episode_col": episode_col if (episode_col and episode_col in data.columns) else None,
+                 "dropped_constant_cols": dropped_const,
+                 "missing_fraction": missing_fraction,
+-                "bootstrap_type": "moving_block" if bootstrap_runs else "none",
++                "bootstrap_type": "within_episode_block_multiple" if bootstrap_runs else "none",
+             },
+         )
+ 
++    pcmci_input: pd.DataFrame | list[pd.DataFrame] = valid_episodes[0] if len(valid_episodes) == 1 else valid_episodes
+     try:
+         result = _pcmci_edges(
+-            numeric,
++            pcmci_input,
+             alpha=alpha,
+             tau_min=tau_min,
+             tau_max=tau_max,
+@@ -93,19 +106,26 @@ def discover_graph(
+             max_conds_dim=max_conds_dim,
+         )
+         result.assumptions_checked.update({
++            "n_episodes": len(valid_episodes),
++            "episode_aware": True,
++            "episode_col": episode_col if (episode_col and episode_col in data.columns) else None,
+             "dropped_constant_cols": dropped_const,
+             "missing_fraction": missing_fraction,
+-            "bootstrap_type": "moving_block" if bootstrap_runs else "none",
++            "bootstrap_type": "within_episode_block_multiple" if bootstrap_runs else "none",
+             "block_size": block_size if bootstrap_runs else 0,
+         })
+         if bootstrap_runs > 0:
+             counts: Counter[tuple[str, str]] = Counter()
+             rng = np.random.default_rng(seed)
+-            eff_block = max(tau_max + 2, min(block_size, max(5, len(numeric) // 4)))
++            min_ep_len = min(len(ep) for ep in valid_episodes)
++            eff_block = max(tau_max + 2, min(block_size, max(5, min_ep_len // 2)))
+             for _ in range(bootstrap_runs):
+-                sampled = _moving_block_bootstrap(numeric, eff_block, rng)
++                sampled_blocks = _moving_block_bootstrap_blocks(valid_episodes, eff_block, rng)
++                boot_input: pd.DataFrame | list[pd.DataFrame] = (
++                    sampled_blocks[0] if len(sampled_blocks) == 1 else sampled_blocks
++                )
+                 boot_res = _pcmci_edges(
+-                    sampled,
++                    boot_input,
+                     alpha=alpha,
+                     tau_min=tau_min,
+                     tau_max=tau_max,
+@@ -116,26 +136,54 @@ def discover_graph(
+             result.stability = {edge: counts[edge] / bootstrap_runs for edge in result.edges}
+         return result
+     except (ImportError, ValueError, RuntimeError) as error:
+-        return _correlation_fallback(numeric, threshold, str(error))
++        return _correlation_fallback(valid_episodes, threshold, str(error))
+ 
+ 
+-def _moving_block_bootstrap(numeric: pd.DataFrame, block_size: int, rng: np.random.Generator) -> pd.DataFrame:
+-    """Sample contiguous temporal blocks with replacement to preserve lag dynamics."""
+-    n = len(numeric)
+-    if n <= block_size:
+-        return numeric.reset_index(drop=True)
+-    max_start = n - block_size
+-    blocks = []
++def _split_episodes(
++    data: pd.DataFrame,
++    kept_cols: list[str],
++    episode_col: str | None,
++) -> list[pd.DataFrame]:
++    """Partition data into per-episode DataFrames preserving caller row order."""
++    if not kept_cols:
++        return []
++    if episode_col and episode_col in data.columns:
++        return [
++            group[kept_cols].reset_index(drop=True)
++            for _, group in data.groupby(episode_col, sort=False)
++        ]
++    return [data[kept_cols].reset_index(drop=True)]
++
++
++def _moving_block_bootstrap_blocks(
++    episodes: list[pd.DataFrame],
++    block_size: int,
++    rng: np.random.Generator,
++) -> list[pd.DataFrame]:
++    """Sample contiguous temporal blocks within individual episodes without concatenating seams."""
++    eligible = [ep for ep in episodes if len(ep) > 0]
++    total_target = sum(len(ep) for ep in eligible)
++    if not eligible:
++        return []
++
++    blocks: list[pd.DataFrame] = []
+     total = 0
+-    while total < n:
+-        start = int(rng.integers(0, max_start + 1))
+-        blocks.append(numeric.iloc[start:start + block_size])
+-        total += block_size
+-    return pd.concat(blocks, ignore_index=True).iloc[:n].reset_index(drop=True)
++    while total < total_target:
++        ep_idx = int(rng.integers(0, len(eligible)))
++        ep = eligible[ep_idx]
++        if len(ep) <= block_size:
++            blocks.append(ep.reset_index(drop=True))
++            total += len(ep)
++        else:
++            max_start = len(ep) - block_size
++            start = int(rng.integers(0, max_start + 1))
++            blocks.append(ep.iloc[start:start + block_size].reset_index(drop=True))
++            total += block_size
++    return blocks
+ 
+ 
+ def _pcmci_edges(
+-    numeric: pd.DataFrame,
++    numeric_or_episodes: pd.DataFrame | list[pd.DataFrame],
+     *,
+     alpha: float,
+     tau_min: int,
+@@ -147,12 +195,26 @@ def _pcmci_edges(
+     from tigramite.independence_tests.parcorr import ParCorr
+     from tigramite.pcmci import PCMCI
+ 
+-    has_missing = bool(numeric.isna().any().any())
+-    if has_missing:
+-        arr = numeric.fillna(_MISSING_SENTINEL).to_numpy(dtype=float)
+-        frame = pp.DataFrame(arr, var_names=list(numeric.columns), missing_flag=_MISSING_SENTINEL)
++    if isinstance(numeric_or_episodes, list):
++        episodes = numeric_or_episodes
+     else:
+-        frame = pp.DataFrame(numeric.to_numpy(dtype=float), var_names=list(numeric.columns))
++        episodes = [numeric_or_episodes]
++
++    cols = list(episodes[0].columns)
++    n_rows = sum(len(ep) for ep in episodes)
++    has_missing = any(bool(ep.isna().any().any()) for ep in episodes)
++    missing_flag = _MISSING_SENTINEL if has_missing else None
++
++    if len(episodes) == 1:
++        ep = episodes[0]
++        arr = ep.fillna(_MISSING_SENTINEL).to_numpy(dtype=float) if has_missing else ep.to_numpy(dtype=float)
++        frame = pp.DataFrame(arr, var_names=cols, missing_flag=missing_flag)
++    else:
++        ep_dict = {
++            idx: (ep.fillna(_MISSING_SENTINEL).to_numpy(dtype=float) if has_missing else ep.to_numpy(dtype=float))
++            for idx, ep in enumerate(episodes)
++        }
++        frame = pp.DataFrame(ep_dict, analysis_mode="multiple", var_names=cols, missing_flag=missing_flag)
+ 
+     pcmci = PCMCI(dataframe=frame, cond_ind_test=ParCorr(significance="analytic"), verbosity=0)
+     results = pcmci.run_pcmciplus(
+@@ -178,7 +240,6 @@ def _pcmci_edges(
+     lags_set: dict[tuple[str, str], set[int]] = {}
+     undirected: set[tuple[str, str]] = set()
+     self_links: set[tuple[str, str]] = set()
+-    cols = list(numeric.columns)
+ 
+     for source_index, source in enumerate(cols):
+         for target_index, target in enumerate(cols):
+@@ -213,19 +274,36 @@ def _pcmci_edges(
+             "alpha": alpha,
+             "fdr_method": fdr_method,
+             "max_conds_dim": max_conds_dim,
+-            "n_rows": len(numeric),
++            "n_rows": n_rows,
+             "n_vars": len(cols),
+         },
+     )
+ 
+ 
+-def _correlation_fallback(numeric: pd.DataFrame, threshold: float, reason: str) -> DiscoveryResult:
+-    lagged = numeric.shift(1).add_suffix("_lag1")
+-    joined = pd.concat([lagged, numeric], axis=1).iloc[1:]
++def _correlation_fallback(
++    numeric_or_episodes: pd.DataFrame | list[pd.DataFrame],
++    threshold: float,
++    reason: str,
++) -> DiscoveryResult:
++    episodes = numeric_or_episodes if isinstance(numeric_or_episodes, list) else [numeric_or_episodes]
++    cols = list(episodes[0].columns) if episodes else []
++    lagged_parts = []
++    for ep in episodes:
++        if len(ep) < 2:
++            continue
++        lagged = ep.shift(1).add_suffix("_lag1")
++        lagged_parts.append(pd.concat([lagged, ep], axis=1).iloc[1:])
++    if not lagged_parts:
++        return DiscoveryResult(
++            edges=set(),
++            method="lagged-correlation fallback",
++            note=f"PCMCI+ unavailable ({reason}). Insufficient samples for fallback.",
++        )
++    joined = pd.concat(lagged_parts, ignore_index=True)
+     edges: set[tuple[str, str]] = set()
+     lags: dict[tuple[str, str], int] = {}
+-    for source in numeric.columns:
+-        for target in numeric.columns:
++    for source in cols:
++        for target in cols:
+             if source == target:
+                 continue
+             source_values = joined[f"{source}_lag1"]
+diff --git a/engine/interventions.py b/engine/interventions.py
+index c6f0360..c553329 100644
+--- a/engine/interventions.py
++++ b/engine/interventions.py
+@@ -17,9 +17,28 @@ class InterventionEstimate:
+     intervention: Mapping[str, float]
+     outcome_rate: float
+     samples: pd.Series
++    # Empirical 2.5th-97.5th percentile across simulated trajectories (kept as
++    # `confidence_interval` for backward API compatibility).
+     confidence_interval: tuple[float, float]
+     downstream_means: pd.Series
+ 
++    @property
++    def mean_standard_error(self) -> float:
++        """Monte Carlo standard error of the estimated mean outcome rate across rollouts."""
++        n = len(self.samples)
++        if n <= 1:
++            return 0.0
++        return float(self.samples.std(ddof=1) / np.sqrt(n))
++
++    @property
++    def mean_effect_interval(self) -> tuple[float, float]:
++        """Approximate 95% Monte Carlo interval for the expected outcome rate (mean +/- 1.96*SE)."""
++        se = self.mean_standard_error
++        return (
++            float(max(0.0, self.outcome_rate - 1.96 * se)),
++            float(min(1.0, self.outcome_rate + 1.96 * se)),
++        )
++
+ 
+ @dataclass(frozen=True)
+ class InterventionAccuracySummary:
+@@ -44,7 +63,12 @@ def estimate_effect(
+     warmup: int = 50,
+     config: SimulatorConfig | None = None,
+ ) -> InterventionEstimate:
+-    """Estimate a simulator-verified do-style effect and a 95% rollout interval."""
++    """Estimate a simulator-verified do-style mean rate and 95% trajectory quantile interval.
++
++    ``confidence_interval`` stores the empirical 2.5th-97.5th percentile across
++    simulated trajectories (trajectory variation), while ``mean_standard_error``
++    quantifies Monte Carlo uncertainty of the estimated mean rate.
++    """
+     result = simulate_intervention(
+         intervention,
+         seed=seed,
+diff --git a/engine/mechanisms.py b/engine/mechanisms.py
+index 3fd6af9..cf2da5f 100644
+--- a/engine/mechanisms.py
++++ b/engine/mechanisms.py
+@@ -46,6 +46,7 @@ class CausalMechanismTwin:
+     max_lag: int
+     initial_means: dict[str, float]
+     graph_edges: set[tuple[str, str]] = field(default_factory=set)
++    assumptions: dict[str, object] = field(default_factory=dict)
+ 
+ 
+ def fit_mechanism(data: pd.DataFrame, target: str, parents: list[str]) -> MechanismModel:
+@@ -59,6 +60,25 @@ def _node_bounds(node: str) -> tuple[float, float] | None:
+     return (0.0, 1.0)
+ 
+ 
++def _split_clean_episodes(
++    data: pd.DataFrame,
++    episode_col: str | None,
++) -> list[pd.DataFrame]:
++    """Partition mechanism training data into per-episode numeric frames without leakage."""
++    drop_cols = ["time", "hazard_index"]
++    if episode_col:
++        drop_cols.append(episode_col)
++
++    def _clean_frame(df: pd.DataFrame) -> pd.DataFrame:
++        cleaned = df.select_dtypes("number").drop(columns=drop_cols, errors="ignore")
++        cleaned = cleaned[[col for col in cleaned.columns if not col.startswith("event_")]]
++        return cleaned.ffill().bfill()
++
++    if episode_col and episode_col in data.columns:
++        return [_clean_frame(group) for _, group in data.groupby(episode_col, sort=False)]
++    return [_clean_frame(data)]
++
++
+ def fit_causal_twin(
+     data: pd.DataFrame,
+     edges: set[tuple[str, str]],
+@@ -67,45 +87,71 @@ def fit_causal_twin(
+     include_self_lag: bool = True,
+     max_lag: int = 1,
+     nonlinear: bool = True,
++    episode_col: str | None = "simulation",
+ ) -> CausalMechanismTwin:
+-    """Fit per-node dynamic mechanisms along the causal graph's contemporaneous DAG order."""
++    """Fit per-node dynamic mechanisms along the causal graph's contemporaneous DAG order.
++
++    Constructs lagged design matrices strictly within each episode (identified by
++    ``episode_col``) and preserves all valid discovered lags without silently
++    clamping multi-lag entries or rewriting contemporaneous cycle edges into lags.
++    """
+     lags_by_edge = lags_by_edge or {}
+-    clean = data.select_dtypes("number").drop(columns=["time", "simulation", "hazard_index"], errors="ignore")
+-    clean = clean[[col for col in clean.columns if not col.startswith("event_")]]
+-    clean = clean.ffill().bfill()
+-    nodes = tuple(clean.columns)
++    episodes = _split_clean_episodes(data, episode_col)
++    if not episodes:
++        raise ValueError("No numeric observations available to fit causal twin.")
++    nodes = tuple(episodes[0].columns)
+ 
+     contemp_dag = nx.DiGraph()
+     contemp_dag.add_nodes_from(nodes)
+     parents_by_node: dict[str, list[tuple[str, int]]] = defaultdict(list)
++    max_discovered_lag = 0
++    preserved_multi_lags: list[str] = []
+ 
+     for src, dst in sorted(edges):
+-        if src not in clean.columns or dst not in clean.columns or src == dst:
++        if src not in nodes or dst not in nodes or src == dst:
+             continue
+-        lag_val = lags_by_edge.get((src, dst), 0)
+-        lag = min(lag_val) if isinstance(lag_val, (tuple, list, set)) else int(lag_val)
+-        lag = max(0, min(lag, max_lag))
+-        parents_by_node[dst].append((src, lag))
+-        if lag == 0:
+-            contemp_dag.add_edge(src, dst)
+-
++        raw_lag = lags_by_edge.get((src, dst), 0)
++        if isinstance(raw_lag, (tuple, list, set)):
++            lag_list = sorted({max(0, int(val)) for val in raw_lag}) or [0]
++        else:
++            lag_list = [max(0, int(raw_lag))]
++        if len(lag_list) > 1 or max(lag_list) > 1:
++            preserved_multi_lags.append(f"{src}->{dst}:{lag_list}")
++        for lag in lag_list:
++            max_discovered_lag = max(max_discovered_lag, lag)
++            parents_by_node[dst].append((src, lag))
++            if lag == 0:
++                contemp_dag.add_edge(src, dst)
++
++    cycle_resolutions: list[dict[str, object]] = []
+     while not nx.is_directed_acyclic_graph(contemp_dag):
+         cycle = nx.find_cycle(contemp_dag)
+         u, v = cycle[-1][0], cycle[-1][1]
+         contemp_dag.remove_edge(u, v)
+-        parents_by_node[v] = [(src, 1 if src == u and lag == 0 else lag) for src, lag in parents_by_node[v]]
++        parents_by_node[v] = [(src, lag) for src, lag in parents_by_node[v] if not (src == u and lag == 0)]
++        cycle_resolutions.append({
++            "removed_contemporaneous_edge": (u, v),
++            "reason": "Contemporaneous cycle broken for sequential topological rollout without fabricating a lagged edge.",
++        })
+ 
+     topo_order = tuple(nx.topological_sort(contemp_dag))
+     mechanisms: dict[str, DynamicNodeMechanism] = {}
+ 
+-    effective_max_lag = max(max_lag, 1 if include_self_lag else 0)
++    effective_max_lag = max(max_lag, max_discovered_lag, 1 if include_self_lag else 0)
++    valid_episodes = [ep for ep in episodes if len(ep) > effective_max_lag]
++    if not valid_episodes:
++        raise ValueError(
++            f"All episodes have length <= effective_max_lag ({effective_max_lag}); cannot construct lagged features."
++        )
++
+     for node in nodes:
+         specs = list(dict.fromkeys(parents_by_node[node]))
+         if include_self_lag and (node, 1) not in specs and node != OUTCOME:
+             specs.append((node, 1))
+         specs_tuple = tuple(specs)
+ 
+-        y_all = clean[node].iloc[effective_max_lag:].to_numpy(dtype=float)
++        y_parts = [ep[node].iloc[effective_max_lag:].to_numpy(dtype=float) for ep in valid_episodes]
++        y_all = np.concatenate(y_parts)
+         is_binary = node == OUTCOME or set(np.unique(y_all)).issubset({0.0, 1.0})
+         bounds = None if is_binary else _node_bounds(node)
+ 
+@@ -123,12 +169,15 @@ def fit_causal_twin(
+             )
+             continue
+ 
+-        cols_X = []
+-        for parent, lag in specs_tuple:
+-            start = effective_max_lag - lag
+-            end = len(clean) - lag
+-            cols_X.append(clean[parent].iloc[start:end].to_numpy(dtype=float))
+-        X = np.column_stack(cols_X)
++        X_parts = []
++        for ep in valid_episodes:
++            cols_X = []
++            for parent, lag in specs_tuple:
++                start = effective_max_lag - lag
++                end = len(ep) - lag
++                cols_X.append(ep[parent].iloc[start:end].to_numpy(dtype=float))
++            X_parts.append(np.column_stack(cols_X))
++        X = np.vstack(X_parts)
+ 
+         if is_binary:
+             unique_classes = np.unique(y_all)
+@@ -184,7 +233,8 @@ def fit_causal_twin(
+                 bounds=bounds,
+             )
+ 
+-    initial_means = {col: float(clean[col].mean()) for col in nodes}
++    combined_clean = pd.concat(valid_episodes, ignore_index=True)
++    initial_means = {col: float(combined_clean[col].mean()) for col in nodes}
+     return CausalMechanismTwin(
+         nodes=nodes,
+         topo_order=topo_order,
+@@ -192,6 +242,14 @@ def fit_causal_twin(
+         max_lag=effective_max_lag,
+         initial_means=initial_means,
+         graph_edges=set(edges),
++        assumptions={
++            "episode_aware": True,
++            "episode_col": episode_col if (episode_col and episode_col in data.columns) else None,
++            "n_episodes": len(valid_episodes),
++            "max_lag_used": effective_max_lag,
++            "preserved_multi_lags": preserved_multi_lags,
++            "cycle_resolutions": cycle_resolutions,
++        },
+     )
+ 
+ 
+diff --git a/visualization/dashboard.py b/visualization/dashboard.py
+index c8fe09c..b8e6c1d 100644
+--- a/visualization/dashboard.py
++++ b/visualization/dashboard.py
+@@ -232,16 +232,20 @@ def render_dashboard(st) -> None:
+         twin_rate, twin_ci, _, _ = rollout_twin_intervention(twin, selected, n_simulations=15, n_steps=350, seed=int(seed))
+ 
+         col_a, col_b, col_c = st.columns(3)
+-        col_a.metric("Simulator baseline rate", f"{baseline_effect.outcome_rate:.3f}")
++        col_a.metric(
++            "Simulator baseline mean rate",
++            f"{baseline_effect.outcome_rate:.3f}",
++            f"mean SE ±{baseline_effect.mean_standard_error:.3f}",
++        )
+         col_b.metric(
+-            "Simulator do() rate",
++            "Simulator do() mean rate",
+             f"{proposed.outcome_rate:.3f}",
+-            f"95% CI [{proposed.confidence_interval[0]:.3f}, {proposed.confidence_interval[1]:.3f}]",
++            f"mean SE ±{proposed.mean_standard_error:.3f} | 95% traj quantile [{proposed.confidence_interval[0]:.3f}, {proposed.confidence_interval[1]:.3f}]",
+         )
+         col_c.metric(
+-            "Learned causal twin prediction",
++            "Learned causal twin mean rate",
+             f"{twin_rate:.3f}",
+-            f"95% CI [{twin_ci[0]:.3f}, {twin_ci[1]:.3f}]",
++            f"95% twin traj quantile [{twin_ci[0]:.3f}, {twin_ci[1]:.3f}] (excludes graph/fit uncertainty)",
+         )
+         base_down = baseline_effect.downstream_means.copy()
+         prop_down = proposed.downstream_means.copy()
+@@ -269,7 +273,8 @@ def render_dashboard(st) -> None:
+                 "smallest evaluated feasible adjustment": feasible.changes,
+                 "simulator-verified risk": round(feasible.estimated_outcome_rate, 4),
+                 "movement / cost proxy": round(feasible.relative_change, 3),
+-                "95% rollout interval": tuple(round(value, 4) for value in feasible.confidence_interval),
++                "95% trajectory quantile interval": tuple(round(value, 4) for value in feasible.confidence_interval),
++                "mean MC standard error": round(baseline_effect.mean_standard_error, 4),
+             })
+         st.json(summary)
+         st.plotly_chart(recommendation_chart(candidates[:20]), use_container_width=True)
+@@ -278,7 +283,7 @@ def render_dashboard(st) -> None:
+                 {
+                     "changes": item.changes,
+                     "incident rate": round(item.estimated_outcome_rate, 4),
+-                    "95% interval": tuple(round(value, 4) for value in item.confidence_interval),
++                    "95% trajectory quantile interval": tuple(round(value, 4) for value in item.confidence_interval),
+                     "cost proxy": item.relative_change,
+                     "target met": item.meets_target,
+                 }
+@@ -352,7 +357,9 @@ def render_dashboard(st) -> None:
+         st.subheader("Uncertainty and synthetic-data assumptions")
+         st.markdown(
+             "- All metrics and time series are synthetic (`powder_handling_v1`/`v2`/`v3`) and not validated against real industrial plant data.\n"
+-            "- Edge stability is moving-block resample consistency, not the probability an edge is causal.\n"
+-            "- Effect intervals describe repeated synthetic rollouts, not real-world safety guarantees.\n"
++            "- Edge stability is intra-episode block-resample consistency, not the probability an edge is causal.\n"
++            "- Trajectory quantile intervals (2.5th-97.5th pct across simulated rollouts) measure variation across trajectories, NOT confidence intervals for the expected mean risk.\n"
++            "- Mean uncertainty from finite Monte Carlo rollouts is reported separately via the standard error (`SE = std / sqrt(n_simulations)`).\n"
++            "- Learned-twin trajectory intervals do not include uncertainty from causal graph discovery or mechanism parameter estimation.\n"
+             "- Observed common causes are assumed; hidden confounding and unseen operating regimes can invalidate estimates."
+         )

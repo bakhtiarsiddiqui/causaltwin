@@ -13,4 +13,4 @@
 
 ## Honest Interpretation
 
-All claims apply exclusively to the declared synthetic simulators (`v1`, `v2`, `v3`) and have not been validated on real industrial plant data.
+All claims apply exclusively to the declared synthetic simulators (`v1`, `v2`, `v3`) and have not been validated on real industrial plant data. Bootstrap stability reflects intra-episode block-resample consistency, not causal probability. Stored `confidence_interval` values represent empirical 2.5th–97.5th trajectory quantile intervals across simulated rollouts (trajectory variation), distinct from Monte Carlo mean standard error (`mean_standard_error`) and graph/mechanism estimation uncertainty.

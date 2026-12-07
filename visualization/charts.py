@@ -50,7 +50,7 @@ def recommendation_chart(recommendations):
         y="intervention",
         color="target met",
         orientation="h",
-        title="Simulator-verified intervention candidates",
+        title="Twin-ranked & synthetic-simulator-validated candidates",
     )
 
 

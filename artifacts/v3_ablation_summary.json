@@ -8,7 +8,7 @@
     "twin_do_rmse": 0.0296,
     "twin_risk_reduction_mae": 0.0189,
     "twin_direction_accuracy": 1.0,
-    "twin_ci_coverage": 0.9,
+    "twin_traj_containment": 0.9,
     "rf_eval_brier_score": 0.0227
   },
   "v3_without_raw_material_moisture": {
@@ -22,7 +22,7 @@
     "twin_do_rmse": 0.0104,
     "twin_risk_reduction_mae": 0.0133,
     "twin_direction_accuracy": 1.0,
-    "twin_ci_coverage": 1.0,
+    "twin_traj_containment": 1.0,
     "rf_eval_brier_score": 0.023
   },
   "v3_without_particle_size_median": {
@@ -36,7 +36,7 @@
     "twin_do_rmse": 0.0254,
     "twin_risk_reduction_mae": 0.0196,
     "twin_direction_accuracy": 1.0,
-    "twin_ci_coverage": 1.0,
+    "twin_traj_containment": 1.0,
     "rf_eval_brier_score": 0.0232
   },
   "v3_without_dust_concentration": {
@@ -50,7 +50,7 @@
     "twin_do_rmse": 0.0587,
     "twin_risk_reduction_mae": 0.0348,
     "twin_direction_accuracy": 1.0,
-    "twin_ci_coverage": 0.8,
+    "twin_traj_containment": 0.8,
     "rf_eval_brier_score": 0.0271
   }
 }

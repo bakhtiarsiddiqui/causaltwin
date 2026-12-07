@@ -1,0 +1,1025 @@
+diff --git a/engine/interventions.py b/engine/interventions.py
+index c6f0360..6f800e8 100644
+--- a/engine/interventions.py
++++ b/engine/interventions.py
+@@ -3,10 +3,11 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+-from typing import Mapping
++from typing import Iterable, Mapping
+ 
+ import numpy as np
+ import pandas as pd
++from scipy.stats import t as student_t
+ 
+ from simulator.core import SimulatorConfig, simulate_intervention
+ from .mechanisms import CausalMechanismTwin, fit_causal_twin, rollout_twin_intervention
+@@ -17,9 +18,28 @@ class InterventionEstimate:
+     intervention: Mapping[str, float]
+     outcome_rate: float
+     samples: pd.Series
++    # Empirical 2.5th-97.5th percentile across simulated trajectories (kept as
++    # `confidence_interval` for backward API compatibility).
+     confidence_interval: tuple[float, float]
+     downstream_means: pd.Series
+ 
++    @property
++    def mean_standard_error(self) -> float:
++        """Monte Carlo standard error of the estimated mean outcome rate across rollouts."""
++        n = len(self.samples)
++        if n <= 1:
++            return 0.0
++        return float(self.samples.std(ddof=1) / np.sqrt(n))
++
++    @property
++    def mean_effect_interval(self) -> tuple[float, float]:
++        """Approximate 95% Monte Carlo interval for the expected outcome rate (mean +/- 1.96*SE)."""
++        se = self.mean_standard_error
++        return (
++            float(max(0.0, self.outcome_rate - 1.96 * se)),
++            float(min(1.0, self.outcome_rate + 1.96 * se)),
++        )
++
+ 
+ @dataclass(frozen=True)
+ class InterventionAccuracySummary:
+@@ -28,12 +48,17 @@ class InterventionAccuracySummary:
+     risk_reduction_mae: float
+     risk_reduction_rmse: float
+     direction_accuracy: float
+-    ci_coverage: float
++    trajectory_interval_containment: float
+     n_interventions: int
+     single_mae: float
+     pairwise_mae: float
+     trap_max_abs_ate: float
+ 
++    @property
++    def ci_coverage(self) -> float:
++        """Backward-compatible alias for trajectory_interval_containment (NOT statistical CI coverage)."""
++        return self.trajectory_interval_containment
++
+ 
+ def estimate_effect(
+     intervention: Mapping[str, float],
+@@ -44,7 +69,12 @@ def estimate_effect(
+     warmup: int = 50,
+     config: SimulatorConfig | None = None,
+ ) -> InterventionEstimate:
+-    """Estimate a simulator-verified do-style effect and a 95% rollout interval."""
++    """Estimate a simulator-verified do-style mean rate and 95% trajectory quantile interval.
++
++    ``confidence_interval`` stores the empirical 2.5th-97.5th percentile across
++    simulated trajectories (trajectory variation), while ``mean_standard_error``
++    quantifies Monte Carlo uncertainty of the estimated mean rate.
++    """
+     result = simulate_intervention(
+         intervention,
+         seed=seed,
+@@ -141,8 +171,9 @@ def evaluate_intervention_accuracy(
+         else:
+             dir_match = bool(np.sign(pred_ate) == np.sign(true_ate))
+ 
+-        # Check coverage against +/- 2*SE uncertainty or Monte Carlo rollout quantile interval
+-        covered = bool(pred_ci[0] <= true_int.outcome_rate <= pred_ci[1])
++        # Empirical trajectory quantile containment: checks whether simulator mean falls
++        # inside the predicted 2.5th-97.5th rollout trajectory interval (not CI coverage).
++        in_traj_interval = bool(pred_ci[0] <= true_int.outcome_rate <= pred_ci[1])
+         kind = "trap" if is_trap else ("pairwise" if len(spec) >= 2 else "single")
+         rows.append({
+             "intervention": ", ".join(f"{k}={v:.2f}" for k, v in spec.items()),
+@@ -150,17 +181,18 @@ def evaluate_intervention_accuracy(
+             "true_baseline_rate": true_base.outcome_rate,
+             "pred_baseline_rate": pred_base_rate,
+             "true_intervened_rate": true_int.outcome_rate,
++            "true_mean_se": true_int.mean_standard_error,
+             "pred_intervened_rate": pred_rate,
+-            "true_ci_low": true_int.confidence_interval[0],
+-            "true_ci_high": true_int.confidence_interval[1],
+-            "pred_ci_low": pred_ci[0],
+-            "pred_ci_high": pred_ci[1],
++            "true_traj_low": true_int.confidence_interval[0],
++            "true_traj_high": true_int.confidence_interval[1],
++            "pred_traj_low": pred_ci[0],
++            "pred_traj_high": pred_ci[1],
+             "true_risk_reduction": true_red,
+             "pred_risk_reduction": pred_red,
+             "abs_rate_error": abs(pred_rate - true_int.outcome_rate),
+             "abs_reduction_error": abs(pred_red - true_red),
+             "direction_match": bool(dir_match),
+-            "ci_covered": covered,
++            "in_predicted_trajectory_interval": in_traj_interval,
+         })
+ 
+     df = pd.DataFrame(rows)
+@@ -174,10 +206,122 @@ def evaluate_intervention_accuracy(
+         risk_reduction_mae=float(df["abs_reduction_error"].mean()),
+         risk_reduction_rmse=float(np.sqrt(np.mean(df["abs_reduction_error"] ** 2))),
+         direction_accuracy=float(df["direction_match"].mean()),
+-        ci_coverage=float(df["ci_covered"].mean()),
++        trajectory_interval_containment=float(df["in_predicted_trajectory_interval"].mean()),
+         n_interventions=len(df),
+         single_mae=float(single_df["abs_rate_error"].mean()) if not single_df.empty else 0.0,
+         pairwise_mae=float(pair_df["abs_rate_error"].mean()) if not pair_df.empty else 0.0,
+         trap_max_abs_ate=float(np.max(np.abs(trap_df["true_risk_reduction"]))) if not trap_df.empty else 0.0,
+     )
+     return summary, df
++
++
++@dataclass
++class PairedInterventionComparison:
++    """Paired common-random-numbers comparison between baseline and proposed do() runs."""
++
++    baseline_rate: float
++    intervened_rate: float
++    baseline_mean_se: float
++    intervened_mean_se: float
++    paired_differences: tuple[float, ...]
++    mean_risk_reduction: float
++    mean_reduction_se: float
++    mean_reduction_ci: tuple[float, float]
++    paired: bool
++    uncertainty_method: str
++    n_evaluation_seeds: int
++    evaluation_seeds: tuple[int, ...]
++
++
++def compare_paired_interventions(
++    baseline: InterventionEstimate,
++    proposed: InterventionEstimate,
++    *,
++    paired: bool = True,
++    evaluation_seeds: Iterable[int] = (),
++    confidence_level: float = 0.95,
++) -> PairedInterventionComparison:
++    """Compute mean risk reduction (baseline - proposed) and its Student-t confidence interval.
++
++    When ``paired=True`` and sample lengths match (the standard CRN contract where both
++    estimates consume seeds ``seed + i`` for ``i = 0 .. n-1``), computes paired differences
++    ``d_i = R_baseline,i - R_intervened,i``, ``SE(mean(d)) = s_d / sqrt(n)``, and a
++    two-sided Student-t interval with ``df = n - 1``. Falls back explicitly to an unpaired
++    Welch t-interval when CRN pairing is disabled or sample sizes differ.
++    """
++    if not 0.0 < confidence_level < 1.0:
++        raise ValueError(f"confidence_level must be in (0, 1), got {confidence_level}")
++
++    b_arr = np.asarray(baseline.samples, dtype=float)
++    p_arr = np.asarray(proposed.samples, dtype=float)
++    seed_tuple = tuple(int(s) for s in evaluation_seeds)
++    alpha = 1.0 - confidence_level
++
++    can_pair = bool(paired and len(b_arr) == len(p_arr) and len(b_arr) > 0)
++    if can_pair and len(b_arr) >= 2:
++        diffs = b_arr - p_arr
++        n = len(diffs)
++        mean_diff = float(np.mean(diffs))
++        sd = float(np.std(diffs, ddof=1))
++        se = float(sd / np.sqrt(n))
++        t_crit = float(student_t.ppf(1.0 - alpha / 2.0, df=n - 1))
++        ci = (float(mean_diff - t_crit * se), float(mean_diff + t_crit * se))
++        return PairedInterventionComparison(
++            baseline_rate=float(baseline.outcome_rate),
++            intervened_rate=float(proposed.outcome_rate),
++            baseline_mean_se=baseline.mean_standard_error,
++            intervened_mean_se=proposed.mean_standard_error,
++            paired_differences=tuple(float(x) for x in diffs),
++            mean_risk_reduction=mean_diff,
++            mean_reduction_se=se,
++            mean_reduction_ci=ci,
++            paired=True,
++            uncertainty_method="paired_crn_student_t_interval",
++            n_evaluation_seeds=n,
++            evaluation_seeds=seed_tuple,
++        )
++
++    if len(b_arr) >= 2 and len(p_arr) >= 2:
++        mean_diff = float(np.mean(b_arr) - np.mean(p_arr))
++        var_b = float(np.var(b_arr, ddof=1)) / len(b_arr)
++        var_p = float(np.var(p_arr, ddof=1)) / len(p_arr)
++        se = float(np.sqrt(var_b + var_p))
++        if se == 0.0:
++            ci = (mean_diff, mean_diff)
++        else:
++            denom = (var_b**2 / (len(b_arr) - 1)) + (var_p**2 / (len(p_arr) - 1))
++            df = float(((var_b + var_p) ** 2) / denom) if denom > 0.0 else float(min(len(b_arr), len(p_arr)) - 1)
++            t_crit = float(student_t.ppf(1.0 - alpha / 2.0, df=max(1.0, df)))
++            ci = (float(mean_diff - t_crit * se), float(mean_diff + t_crit * se))
++        return PairedInterventionComparison(
++            baseline_rate=float(baseline.outcome_rate),
++            intervened_rate=float(proposed.outcome_rate),
++            baseline_mean_se=baseline.mean_standard_error,
++            intervened_mean_se=proposed.mean_standard_error,
++            paired_differences=(),
++            mean_risk_reduction=mean_diff,
++            mean_reduction_se=se,
++            mean_reduction_ci=ci,
++            paired=False,
++            uncertainty_method="unpaired_welch_t_interval",
++            n_evaluation_seeds=min(len(b_arr), len(p_arr)),
++            evaluation_seeds=seed_tuple,
++        )
++
++    n_min = int(min(len(b_arr), len(p_arr)))
++    mean_diff = float(baseline.outcome_rate - proposed.outcome_rate)
++    paired_diffs = tuple(float(x) for x in (b_arr - p_arr)) if (can_pair and n_min == 1) else ()
++    return PairedInterventionComparison(
++        baseline_rate=float(baseline.outcome_rate),
++        intervened_rate=float(proposed.outcome_rate),
++        baseline_mean_se=baseline.mean_standard_error,
++        intervened_mean_se=proposed.mean_standard_error,
++        paired_differences=paired_diffs,
++        mean_risk_reduction=mean_diff,
++        mean_reduction_se=0.0,
++        mean_reduction_ci=(mean_diff, mean_diff),
++        paired=bool(can_pair),
++        uncertainty_method="insufficient_samples",
++        n_evaluation_seeds=n_min,
++        evaluation_seeds=seed_tuple,
++    )
+diff --git a/engine/recommender.py b/engine/recommender.py
+index d6434b5..a005e96 100644
+--- a/engine/recommender.py
++++ b/engine/recommender.py
+@@ -1,23 +1,68 @@
+-"""Bounded discrete search for small feasible control changes in the simulator."""
++"""Learned causal-twin candidate search with independent CRN simulator validation."""
+ 
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ from itertools import combinations, product
+-from typing import Iterable, Mapping
++from typing import Iterable, Mapping, Sequence
++
++import pandas as pd
+ 
+ from simulator.core import SimulatorConfig
+ from simulator.ground_truth import CONTROL_BOUNDS, CONTROL_DEFAULTS
+-from .interventions import InterventionEstimate, estimate_effect
++from .discovery import DiscoveryResult, discover_graph
++from .interventions import (
++    InterventionEstimate,
++    PairedInterventionComparison,
++    compare_paired_interventions,
++    estimate_effect,
++)
++from .mechanisms import CausalMechanismTwin, fit_causal_twin, rollout_twin_intervention
++
++
++@dataclass
++class TwinCandidatePrediction:
++    """Candidate outcome metrics predicted solely by a fitted CausalMechanismTwin."""
++
++    changes: dict[str, float]
++    relative_change: float
++    twin_baseline_rate: float
++    twin_predicted_rate: float
++    twin_trajectory_interval: tuple[float, float]
++    twin_risk_reduction: float
++    twin_meets_target: bool
++    twin_beneficial: bool
++    twin_rank: int = 0
+ 
+ 
+ @dataclass
+ class Recommendation:
+     changes: dict[str, float]
++    # Primary outcome rate and trajectory interval retained for backward API compatibility
++    # (holds simulator-validated values when `validate_with_simulator=True`, else twin values).
+     estimated_outcome_rate: float
+     confidence_interval: tuple[float, float]
+     relative_change: float
+     meets_target: bool
++    twin_baseline_rate: float | None = None
++    twin_predicted_rate: float | None = None
++    twin_trajectory_interval: tuple[float, float] | None = None
++    twin_risk_reduction: float | None = None
++    twin_meets_target: bool = False
++    twin_rank: int | None = None
++    simulator_baseline_rate: float | None = None
++    simulator_validated_rate: float | None = None
++    simulator_trajectory_interval: tuple[float, float] | None = None
++    simulator_risk_reduction: float | None = None
++    prediction_error: float | None = None
++    reduction_prediction_error: float | None = None
++    paired_reduction_se: float | None = None
++    paired_reduction_ci: tuple[float, float] | None = None
++    uncertainty_method: str = "unpaired"
++    n_evaluation_seeds: int = 0
++    evaluation_seeds: tuple[int, ...] = ()
++    validation_status: str = "unvalidated"
++    rejection_reason: str | None = None
+ 
+ 
+ @dataclass
+@@ -27,6 +72,13 @@ class MinimumEffectiveResult:
+     recommendation: Recommendation | None
+     evaluated_count: int
+     message: str
++    twin_baseline_rate: float | None = None
++    abstained: bool = False
++    abstention_reason: str | None = None
++    validation_status: str = "validated"
++    n_evaluation_seeds: int = 0
++    evaluation_seeds: tuple[int, ...] = ()
++    discovery_method: str | None = None
+ 
+ 
+ def _validate_controls(controls: list[str], bounds: Mapping[str, tuple[float, float]]) -> None:
+@@ -54,25 +106,10 @@ def _pairwise_levels(control: str, low: float, high: float) -> list[float]:
+     return sorted({round(min(high, max(low, v)), 4) for v in raw})
+ 
+ 
+-def recommend(
+-    controls: Iterable[str],
+-    target_rate: float = 0.05,
+-    *,
+-    n_simulations: int = 20,
+-    n_steps: int = 400,
+-    seed: int = 19,
+-    bounds: Mapping[str, tuple[float, float]] | None = None,
+-    defaults: Mapping[str, float] | None = None,
+-    config: SimulatorConfig | None = None,
+-) -> list[Recommendation]:
+-    """Evaluate a bounded discrete single+pairwise grid and rank by feasibility, then cost."""
+-    if not 0.0 <= target_rate <= 1.0:
+-        raise ValueError(f"target_rate must be in [0, 1], got {target_rate}")
+-    control_list = list(controls)
+-    active_bounds = dict(bounds or CONTROL_BOUNDS)
+-    active_defaults = dict(defaults or CONTROL_DEFAULTS)
+-    _validate_controls(control_list, active_bounds)
+-
++def _build_candidate_grid(
++    control_list: list[str],
++    active_bounds: Mapping[str, tuple[float, float]],
++) -> list[dict[str, float]]:
+     candidates: list[dict[str, float]] = []
+     for control in control_list:
+         low, high = active_bounds[control]
+@@ -85,30 +122,352 @@ def recommend(
+         for va, vb in product(levels_a, levels_b):
+             candidates.append({a: va, b: vb})
+ 
+-    evaluated: list[Recommendation] = []
+     for candidate in candidates:
+         for control, val in candidate.items():
+             low, high = active_bounds[control]
+             if not (low <= val <= high):
+                 raise ValueError(f"Candidate {control}={val} outside bounds [{low}, {high}]")
+-        estimate: InterventionEstimate = estimate_effect(
++    return candidates
++
++
++def _orient_terminal_outcome_edges(
++    discovered: DiscoveryResult,
++    outcome: str = "explosion",
++) -> tuple[set[tuple[str, str]], dict[tuple[str, str], tuple[int, ...]]]:
++    """Copy discovered edges and orient undirected Markov-equivalent links into terminal outcome."""
++    edges = set(discovered.edges)
++    lags = dict(discovered.lags_by_edge)
++    for u, v in discovered.undirected_edges:
++        if v == outcome:
++            edges.add((u, outcome))
++            lags.setdefault((u, outcome), (0,))
++        elif u == outcome:
++            edges.add((v, outcome))
++            lags.setdefault((v, outcome), (0,))
++    return edges, lags
++
++
++def prepare_recommendation_twin(
++    *,
++    twin: CausalMechanismTwin | None = None,
++    observational_data: pd.DataFrame | None = None,
++    discovery_result: DiscoveryResult | None = None,
++    train_seed: int | None = None,
++    eval_seed: int = 19,
++    n_steps: int = 400,
++    config: SimulatorConfig | None = None,
++    orient_outcome_sink: bool = True,
++) -> tuple[CausalMechanismTwin | None, DiscoveryResult | None, str | None, str | None]:
++    """Obtain or fit a CausalMechanismTwin strictly separated from simulator validation seeds."""
++    if discovery_result is not None and "fallback" in discovery_result.method.lower():
++        return (
++            None,
++            discovery_result,
++            "abstained_fallback_not_causal",
++            "Discovery fell back to lagged correlation without causal PCMCI+ evidence; abstaining from causal recommendations.",
++        )
++
++    if twin is not None:
++        if "explosion" not in twin.mechanisms or not twin.nodes:
++            return (
++                None,
++                discovery_result,
++                "abstained_missing_outcome_mechanism",
++                "Fitted CausalMechanismTwin lacks a learned mechanism for target outcome 'explosion'.",
++            )
++        return twin, discovery_result, None, None
++
++    obs = observational_data
++    if obs is None:
++        from simulator.core import simulate_observational_data
++
++        active_train_seed = int(eval_seed) + 1000 if train_seed is None else int(train_seed)
++        obs = simulate_observational_data(
++            n_steps=max(500, n_steps),
++            seed=active_train_seed,
++            config=config,
++        ).data
++    elif len(obs) < 30:
++        return (
++            None,
++            discovery_result,
++            "abstained_insufficient_training_data",
++            f"Observational training data has only {len(obs)} rows (< 30 required) to fit a causal twin.",
++        )
++
++    discovered = discovery_result if discovery_result is not None else discover_graph(obs, bootstrap_runs=0)
++    if "fallback" in discovered.method.lower():
++        return (
++            None,
++            discovered,
++            "abstained_fallback_not_causal",
++            "Discovery fell back to lagged correlation without causal PCMCI+ evidence; abstaining from causal recommendations.",
++        )
++
++    if orient_outcome_sink:
++        edges, lags = _orient_terminal_outcome_edges(discovered, outcome="explosion")
++    else:
++        edges, lags = set(discovered.edges), dict(discovered.lags_by_edge)
++
++    fitted_twin = fit_causal_twin(obs, edges, lags)
++    if "explosion" not in fitted_twin.mechanisms or not fitted_twin.nodes:
++        return (
++            None,
++            discovered,
++            "abstained_missing_outcome_mechanism",
++            "Fitted CausalMechanismTwin lacks a learned mechanism for target outcome 'explosion'.",
++        )
++    return fitted_twin, discovered, None, None
++
++
++def evaluate_candidates_with_twin(
++    twin: CausalMechanismTwin,
++    candidates: Sequence[Mapping[str, float]],
++    target_rate: float = 0.05,
++    *,
++    n_simulations: int = 20,
++    n_steps: int = 400,
++    seed: int = 519,
++    defaults: Mapping[str, float] | None = None,
++) -> tuple[float, list[TwinCandidatePrediction]]:
++    """Score and rank intervention candidates purely using the learned CausalMechanismTwin.
++
++    Never imports or invokes simulator ground-truth equations.
++    """
++    active_defaults = dict(defaults or CONTROL_DEFAULTS)
++    twin_base_rate, _, _, _ = rollout_twin_intervention(
++        twin,
++        {},
++        n_simulations=n_simulations,
++        n_steps=n_steps,
++        seed=seed,
++    )
++
++    predictions: list[TwinCandidatePrediction] = []
++    for raw_candidate in candidates:
++        candidate = dict(raw_candidate)
++        pred_rate, pred_ci, _, _ = rollout_twin_intervention(
++            twin,
+             candidate,
+             n_simulations=n_simulations,
+             n_steps=n_steps,
+             seed=seed,
+-            config=config,
+         )
+         movement = sum(abs(value - active_defaults.get(control, 0.5)) for control, value in candidate.items())
+-        evaluated.append(
+-            Recommendation(
++        twin_reduction = float(twin_base_rate - pred_rate)
++        twin_beneficial = bool(twin_reduction > 0.0)
++        twin_meets_target = bool(twin_beneficial and pred_rate <= target_rate)
++        predictions.append(
++            TwinCandidatePrediction(
+                 changes=candidate,
+-                estimated_outcome_rate=estimate.outcome_rate,
+-                confidence_interval=estimate.confidence_interval,
+                 relative_change=float(movement),
+-                meets_target=bool(estimate.outcome_rate <= target_rate),
++                twin_baseline_rate=float(twin_base_rate),
++                twin_predicted_rate=float(pred_rate),
++                twin_trajectory_interval=(float(pred_ci[0]), float(pred_ci[1])),
++                twin_risk_reduction=twin_reduction,
++                twin_meets_target=twin_meets_target,
++                twin_beneficial=twin_beneficial,
++            )
++        )
++
++    ranked = sorted(
++        predictions,
++        key=lambda item: (
++            not item.twin_meets_target,
++            not item.twin_beneficial,
++            item.relative_change,
++            item.twin_predicted_rate,
++        ),
++    )
++    for idx, item in enumerate(ranked):
++        item.twin_rank = idx
++    return float(twin_base_rate), ranked
++
++
++def validate_candidate_with_simulator(
++    twin_prediction: TwinCandidatePrediction,
++    sim_baseline: InterventionEstimate,
++    *,
++    target_rate: float,
++    n_simulations: int,
++    n_steps: int,
++    seed: int,
++    evaluation_seeds: tuple[int, ...],
++    config: SimulatorConfig | None = None,
++    sim_proposed: InterventionEstimate | None = None,
++) -> Recommendation:
++    """Validate a twin-evaluated candidate against independent simulator CRN rollouts and safety gates."""
++    proposed = (
++        sim_proposed
++        if sim_proposed is not None
++        else estimate_effect(
++            twin_prediction.changes,
++            n_simulations=n_simulations,
++            n_steps=n_steps,
++            seed=seed,
++            config=config,
++        )
++    )
++    paired: PairedInterventionComparison = compare_paired_interventions(
++        sim_baseline,
++        proposed,
++        paired=True,
++        evaluation_seeds=evaluation_seeds,
++    )
++    prediction_error = float(abs(twin_prediction.twin_predicted_rate - paired.intervened_rate))
++    reduction_prediction_error = float(abs(twin_prediction.twin_risk_reduction - paired.mean_risk_reduction))
++
++    ci_low, ci_high = paired.mean_reduction_ci
++    meets_target = False
++    rejection_reason: str | None = None
++    if paired.n_evaluation_seeds < 2 or "insufficient" in paired.uncertainty_method:
++        validation_status = "abstained_insufficient_evaluation_data"
++        rejection_reason = (
++            "Insufficient evaluation seeds (< 2) to compute paired standard error and Student-t CI."
++        )
++    elif paired.mean_risk_reduction < 0.0 or ci_high < 0.0 or paired.intervened_rate > paired.baseline_rate:
++        validation_status = "rejected_harmful_intervention"
++        rejection_reason = "Simulator validation shows the intervention increases outcome risk relative to baseline."
++    elif paired.mean_risk_reduction <= 0.0 or ci_low <= 0.0:
++        validation_status = "rejected_no_supported_reduction"
++        rejection_reason = "Paired 95% confidence interval for risk reduction includes zero or adverse effects."
++    elif paired.intervened_rate > target_rate:
++        validation_status = "validated_above_target"
++        rejection_reason = "Positive risk reduction is supported, but simulator-validated rate exceeds target_rate."
++    else:
++        validation_status = "validated_beneficial"
++        meets_target = True
++
++    return Recommendation(
++        changes=dict(twin_prediction.changes),
++        estimated_outcome_rate=float(paired.intervened_rate),
++        confidence_interval=proposed.confidence_interval,
++        relative_change=float(twin_prediction.relative_change),
++        meets_target=meets_target,
++        twin_baseline_rate=float(twin_prediction.twin_baseline_rate),
++        twin_predicted_rate=float(twin_prediction.twin_predicted_rate),
++        twin_trajectory_interval=twin_prediction.twin_trajectory_interval,
++        twin_risk_reduction=float(twin_prediction.twin_risk_reduction),
++        twin_meets_target=bool(twin_prediction.twin_meets_target),
++        twin_rank=int(twin_prediction.twin_rank),
++        simulator_baseline_rate=float(paired.baseline_rate),
++        simulator_validated_rate=float(paired.intervened_rate),
++        simulator_trajectory_interval=proposed.confidence_interval,
++        simulator_risk_reduction=float(paired.mean_risk_reduction),
++        prediction_error=prediction_error,
++        reduction_prediction_error=reduction_prediction_error,
++        paired_reduction_se=float(paired.mean_reduction_se),
++        paired_reduction_ci=(float(ci_low), float(ci_high)),
++        uncertainty_method=paired.uncertainty_method,
++        n_evaluation_seeds=paired.n_evaluation_seeds,
++        evaluation_seeds=paired.evaluation_seeds,
++        validation_status=validation_status,
++        rejection_reason=rejection_reason,
++    )
++
++
++def recommend(
++    controls: Iterable[str],
++    target_rate: float = 0.05,
++    *,
++    n_simulations: int = 20,
++    n_steps: int = 400,
++    seed: int = 19,
++    bounds: Mapping[str, tuple[float, float]] | None = None,
++    defaults: Mapping[str, float] | None = None,
++    config: SimulatorConfig | None = None,
++    twin: CausalMechanismTwin | None = None,
++    observational_data: pd.DataFrame | None = None,
++    discovery_result: DiscoveryResult | None = None,
++    train_seed: int | None = None,
++    twin_n_simulations: int | None = None,
++    twin_seed: int | None = None,
++    validate_with_simulator: bool = True,
++    orient_outcome_sink: bool = True,
++) -> list[Recommendation]:
++    """Evaluate single+pairwise candidates on the learned causal twin, then independently validate."""
++    if not 0.0 <= target_rate <= 1.0:
++        raise ValueError(f"target_rate must be in [0, 1], got {target_rate}")
++    control_list = list(controls)
++    active_bounds = dict(bounds or CONTROL_BOUNDS)
++    active_defaults = dict(defaults or CONTROL_DEFAULTS)
++    _validate_controls(control_list, active_bounds)
++
++    active_twin, _, abstention_status, _ = prepare_recommendation_twin(
++        twin=twin,
++        observational_data=observational_data,
++        discovery_result=discovery_result,
++        train_seed=train_seed,
++        eval_seed=seed,
++        n_steps=n_steps,
++        config=config,
++        orient_outcome_sink=orient_outcome_sink,
++    )
++    if active_twin is None or abstention_status is not None:
++        return []
++
++    candidates = _build_candidate_grid(control_list, active_bounds)
++    active_twin_sims = int(twin_n_simulations) if twin_n_simulations is not None else max(2, int(n_simulations))
++    active_twin_seed = int(twin_seed) if twin_seed is not None else int(seed) + 500
++
++    _, twin_ranked = evaluate_candidates_with_twin(
++        active_twin,
++        candidates,
++        target_rate=target_rate,
++        n_simulations=active_twin_sims,
++        n_steps=n_steps,
++        seed=active_twin_seed,
++        defaults=active_defaults,
++    )
++
++    if not validate_with_simulator:
++        return [
++            Recommendation(
++                changes=dict(item.changes),
++                estimated_outcome_rate=item.twin_predicted_rate,
++                confidence_interval=item.twin_trajectory_interval,
++                relative_change=item.relative_change,
++                meets_target=item.twin_meets_target,
++                twin_baseline_rate=item.twin_baseline_rate,
++                twin_predicted_rate=item.twin_predicted_rate,
++                twin_trajectory_interval=item.twin_trajectory_interval,
++                twin_risk_reduction=item.twin_risk_reduction,
++                twin_meets_target=item.twin_meets_target,
++                twin_rank=item.twin_rank,
++                validation_status="twin_only_unvalidated",
+             )
++            for item in twin_ranked
++        ]
++
++    evaluation_seeds = tuple(int(seed) + i for i in range(max(0, int(n_simulations))))
++    sim_baseline = estimate_effect(
++        {},
++        n_simulations=n_simulations,
++        n_steps=n_steps,
++        seed=seed,
++        config=config,
++    )
++    validated = [
++        validate_candidate_with_simulator(
++            twin_pred,
++            sim_baseline,
++            target_rate=target_rate,
++            n_simulations=n_simulations,
++            n_steps=n_steps,
++            seed=seed,
++            evaluation_seeds=evaluation_seeds,
++            config=config,
+         )
+-    return sorted(evaluated, key=lambda item: (not item.meets_target, item.relative_change, item.estimated_outcome_rate))
++        for twin_pred in twin_ranked
++    ]
++    return sorted(
++        validated,
++        key=lambda item: (
++            not item.meets_target,
++            item.relative_change,
++            item.estimated_outcome_rate,
++        ),
++    )
+ 
+ 
+ def find_minimum_effective(
+@@ -121,12 +480,27 @@ def find_minimum_effective(
+     bounds: Mapping[str, tuple[float, float]] | None = None,
+     defaults: Mapping[str, float] | None = None,
+     config: SimulatorConfig | None = None,
++    twin: CausalMechanismTwin | None = None,
++    observational_data: pd.DataFrame | None = None,
++    discovery_result: DiscoveryResult | None = None,
++    train_seed: int | None = None,
++    twin_n_simulations: int | None = None,
++    twin_seed: int | None = None,
++    orient_outcome_sink: bool = True,
+ ) -> MinimumEffectiveResult:
+-    """Return the smallest feasible candidate in the evaluated discrete search space.
++    """Return the smallest simulator-validated feasible candidate evaluated via the learned causal twin.
+ 
+-    This is explicitly a bounded discrete grid search rather than a global continuous
+-    optimum. Outcome rates are verified via matched simulator rollouts.
++    Uses the learned CausalMechanismTwin for candidate prediction and independent simulator
++    CRN rollouts for verification and safety/statistical gating. Abstains cleanly on
++    insufficient evaluation seeds, correlation-only fallback graphs, or missing outcome mechanisms.
+     """
++    if not 0.0 <= target_rate <= 1.0:
++        raise ValueError(f"target_rate must be in [0, 1], got {target_rate}")
++    control_list = list(controls)
++    active_bounds = dict(bounds or CONTROL_BOUNDS)
++    _validate_controls(control_list, active_bounds)
++
++    evaluation_seeds = tuple(int(seed) + i for i in range(max(0, int(n_simulations))))
+     baseline = estimate_effect(
+         {},
+         n_simulations=n_simulations,
+@@ -134,8 +508,54 @@ def find_minimum_effective(
+         seed=seed,
+         config=config,
+     )
++
++    active_twin, resolved_discovery, abstention_status, abstention_reason = prepare_recommendation_twin(
++        twin=twin,
++        observational_data=observational_data,
++        discovery_result=discovery_result,
++        train_seed=train_seed,
++        eval_seed=seed,
++        n_steps=n_steps,
++        config=config,
++        orient_outcome_sink=orient_outcome_sink,
++    )
++    discovery_method = resolved_discovery.method if resolved_discovery is not None else None
++
++    if active_twin is None or abstention_status is not None:
++        return MinimumEffectiveResult(
++            baseline_rate=baseline.outcome_rate,
++            target_rate=target_rate,
++            recommendation=None,
++            evaluated_count=0,
++            message=f"Abstained from causal recommendation: {abstention_reason}",
++            twin_baseline_rate=None,
++            abstained=True,
++            abstention_reason=abstention_reason,
++            validation_status=abstention_status or "abstained",
++            n_evaluation_seeds=len(evaluation_seeds),
++            evaluation_seeds=evaluation_seeds,
++            discovery_method=discovery_method,
++        )
++
++    if n_simulations < 2:
++        reason = "Insufficient evaluation seeds (< 2) to compute paired standard error and Student-t confidence interval."
++        return MinimumEffectiveResult(
++            baseline_rate=baseline.outcome_rate,
++            target_rate=target_rate,
++            recommendation=None,
++            evaluated_count=0,
++            message=f"Abstained from causal recommendation: {reason}",
++            twin_baseline_rate=None,
++            abstained=True,
++            abstention_reason=reason,
++            validation_status="abstained_insufficient_evaluation_data",
++            n_evaluation_seeds=len(evaluation_seeds),
++            evaluation_seeds=evaluation_seeds,
++            discovery_method=discovery_method,
++        )
++
+     candidates = recommend(
+-        controls,
++        control_list,
+         target_rate,
+         n_simulations=n_simulations,
+         n_steps=n_steps,
+@@ -143,11 +563,31 @@ def find_minimum_effective(
+         bounds=bounds,
+         defaults=defaults,
+         config=config,
++        twin=active_twin,
++        discovery_result=resolved_discovery,
++        twin_n_simulations=twin_n_simulations,
++        twin_seed=twin_seed,
++        validate_with_simulator=True,
++        orient_outcome_sink=orient_outcome_sink,
+     )
+     feasible = next((item for item in candidates if item.meets_target), None)
++    twin_base = candidates[0].twin_baseline_rate if candidates else None
+     message = (
+         "Smallest feasible candidate found within the evaluated discrete search space (not a continuous global optimum)."
+         if feasible
+         else "No feasible candidate found within the evaluated discrete search space; expand operational ranges or revise the target."
+     )
+-    return MinimumEffectiveResult(baseline.outcome_rate, target_rate, feasible, len(candidates), message)
++    return MinimumEffectiveResult(
++        baseline_rate=baseline.outcome_rate,
++        target_rate=target_rate,
++        recommendation=feasible,
++        evaluated_count=len(candidates),
++        message=message,
++        twin_baseline_rate=twin_base,
++        abstained=False,
++        abstention_reason=None,
++        validation_status="validated" if feasible else "no_validated_feasible_candidate",
++        n_evaluation_seeds=len(evaluation_seeds),
++        evaluation_seeds=evaluation_seeds,
++        discovery_method=discovery_method,
++    )
+diff --git a/visualization/dashboard.py b/visualization/dashboard.py
+index c8fe09c..df93e93 100644
+--- a/visualization/dashboard.py
++++ b/visualization/dashboard.py
+@@ -12,7 +12,7 @@ from engine.discovery import discover_graph
+ from engine.dynamics import compare_windows, rolling_discovery
+ from engine.evaluation import score_graph
+ from engine.events import event_rows
+-from engine.interventions import compare_to_baseline
++from engine.interventions import compare_paired_interventions, compare_to_baseline
+ from engine.mechanisms import fit_causal_twin, rollout_twin_intervention
+ from engine.recommender import recommend
+ from simulator.core import SimulatorConfig, simulate_observational_data
+@@ -231,17 +231,32 @@ def render_dashboard(st) -> None:
+         twin = fit_causal_twin(data, discovered.edges, discovered.lags_by_edge)
+         twin_rate, twin_ci, _, _ = rollout_twin_intervention(twin, selected, n_simulations=15, n_steps=350, seed=int(seed))
+ 
++        paired_whatif = compare_paired_interventions(
++            baseline_effect,
++            proposed,
++            paired=True,
++            evaluation_seeds=tuple(int(seed) + i for i in range(20)),
++        )
+         col_a, col_b, col_c = st.columns(3)
+-        col_a.metric("Simulator baseline rate", f"{baseline_effect.outcome_rate:.3f}")
++        col_a.metric(
++            "Simulator baseline mean rate",
++            f"{baseline_effect.outcome_rate:.3f}",
++            f"mean SE ±{baseline_effect.mean_standard_error:.3f}",
++        )
+         col_b.metric(
+-            "Simulator do() rate",
++            "Simulator do() mean rate",
+             f"{proposed.outcome_rate:.3f}",
+-            f"95% CI [{proposed.confidence_interval[0]:.3f}, {proposed.confidence_interval[1]:.3f}]",
++            f"paired diff {paired_whatif.mean_risk_reduction:+.3f} (SE ±{paired_whatif.mean_reduction_se:.3f})",
+         )
+         col_c.metric(
+-            "Learned causal twin prediction",
++            "Learned causal twin mean rate",
+             f"{twin_rate:.3f}",
+-            f"95% CI [{twin_ci[0]:.3f}, {twin_ci[1]:.3f}]",
++            f"95% twin traj quantile [{twin_ci[0]:.3f}, {twin_ci[1]:.3f}] (excludes graph/fit uncertainty)",
++        )
++        st.caption(
++            f"Paired CRN 95% Student-t CI for mean risk reduction: "
++            f"[{paired_whatif.mean_reduction_ci[0]:+.4f}, {paired_whatif.mean_reduction_ci[1]:+.4f}] "
++            f"({paired_whatif.uncertainty_method}, n={paired_whatif.n_evaluation_seeds} seeds)."
+         )
+         base_down = baseline_effect.downstream_means.copy()
+         prop_down = proposed.downstream_means.copy()
+@@ -252,40 +267,100 @@ def render_dashboard(st) -> None:
+ 
+     with recommendations_tab:
+         target = st.slider("Target simulated incident rate", 0.0, 0.30, 0.04, 0.01)
+-        candidates = recommend(CONTROLLABLES, target_rate=target, n_simulations=12, n_steps=300, seed=int(seed), config=sim_config)
++        validation_seed = int(seed) + 100
++        candidates = recommend(
++            CONTROLLABLES,
++            target_rate=target,
++            n_simulations=12,
++            n_steps=300,
++            seed=validation_seed,
++            config=sim_config,
++            observational_data=data,
++            discovery_result=discovered,
++        )
+         feasible = next((item for item in candidates if item.meets_target), None)
+-        if feasible:
+-            st.success("Smallest feasible candidate found within the evaluated discrete search space (not a continuous global optimum).")
++        if not candidates:
++            st.warning(
++                "Causal recommendations abstained: insufficient causal discovery evidence "
++                f"(method={discovered.method}) or missing outcome mechanism."
++            )
++        elif feasible:
++            st.success(
++                "Smallest feasible candidate found via learned causal twin evaluation and independent "
++                "CRN simulator validation within the discrete search space (not a continuous global optimum)."
++            )
+         else:
+-            st.warning("No feasible candidate found within the evaluated discrete search space; expand operational ranges or revise the target.")
++            st.warning(
++                "No feasible candidate passed independent simulator validation within the evaluated discrete search space; "
++                "expand operational ranges or revise the target."
++            )
+         summary = {
+             "scenario_version": version,
+-            "baseline risk": round(baseline_effect.outcome_rate, 4),
++            "discovery_method": discovered.method,
++            "baseline risk (sim, validation seed)": round(candidates[0].simulator_baseline_rate, 4)
++            if candidates and candidates[0].simulator_baseline_rate is not None
++            else round(baseline_effect.outcome_rate, 4),
++            "twin baseline risk": round(candidates[0].twin_baseline_rate, 4)
++            if candidates and candidates[0].twin_baseline_rate is not None
++            else None,
+             "target": target,
++            "validation_seed_start": validation_seed,
+             "evaluated discrete candidates": len(candidates),
+         }
+         if feasible:
+             summary.update({
+                 "smallest evaluated feasible adjustment": feasible.changes,
++                "learned-twin predicted risk": round(feasible.twin_predicted_rate, 4)
++                if feasible.twin_predicted_rate is not None
++                else None,
+                 "simulator-verified risk": round(feasible.estimated_outcome_rate, 4),
++                "prediction error (abs)": round(feasible.prediction_error, 4)
++                if feasible.prediction_error is not None
++                else None,
++                "paired CRN risk reduction": round(feasible.simulator_risk_reduction, 4)
++                if feasible.simulator_risk_reduction is not None
++                else None,
++                "paired reduction mean SE": round(feasible.paired_reduction_se, 4)
++                if feasible.paired_reduction_se is not None
++                else None,
++                "95% paired reduction CI": tuple(round(value, 4) for value in feasible.paired_reduction_ci)
++                if feasible.paired_reduction_ci is not None
++                else None,
++                "validation_status": feasible.validation_status,
+                 "movement / cost proxy": round(feasible.relative_change, 3),
+-                "95% rollout interval": tuple(round(value, 4) for value in feasible.confidence_interval),
++                "95% trajectory quantile interval": tuple(round(value, 4) for value in feasible.confidence_interval),
+             })
+         st.json(summary)
+-        st.plotly_chart(recommendation_chart(candidates[:20]), use_container_width=True)
+-        st.dataframe(
+-            [
+-                {
+-                    "changes": item.changes,
+-                    "incident rate": round(item.estimated_outcome_rate, 4),
+-                    "95% interval": tuple(round(value, 4) for value in item.confidence_interval),
+-                    "cost proxy": item.relative_change,
+-                    "target met": item.meets_target,
+-                }
+-                for item in candidates
+-            ],
+-            use_container_width=True,
+-        )
++        if candidates:
++            st.plotly_chart(recommendation_chart(candidates[:20]), use_container_width=True)
++            st.dataframe(
++                [
++                    {
++                        "changes": item.changes,
++                        "twin predicted rate": round(item.twin_predicted_rate, 4)
++                        if item.twin_predicted_rate is not None
++                        else None,
++                        "simulator validated rate": round(item.estimated_outcome_rate, 4),
++                        "abs pred error": round(item.prediction_error, 4)
++                        if item.prediction_error is not None
++                        else None,
++                        "paired reduction": round(item.simulator_risk_reduction, 4)
++                        if item.simulator_risk_reduction is not None
++                        else None,
++                        "paired SE": round(item.paired_reduction_se, 4)
++                        if item.paired_reduction_se is not None
++                        else None,
++                        "95% paired reduction CI": tuple(round(value, 4) for value in item.paired_reduction_ci)
++                        if item.paired_reduction_ci is not None
++                        else None,
++                        "validation status": item.validation_status,
++                        "cost proxy": item.relative_change,
++                        "target met": item.meets_target,
++                    }
++                    for item in candidates
++                ],
++                use_container_width=True,
++            )
+ 
+     with evidence_tab:
+         st.subheader("Dynamic rolling-window monitoring")
+@@ -352,7 +427,9 @@ def render_dashboard(st) -> None:
+         st.subheader("Uncertainty and synthetic-data assumptions")
+         st.markdown(
+             "- All metrics and time series are synthetic (`powder_handling_v1`/`v2`/`v3`) and not validated against real industrial plant data.\n"
+-            "- Edge stability is moving-block resample consistency, not the probability an edge is causal.\n"
+-            "- Effect intervals describe repeated synthetic rollouts, not real-world safety guarantees.\n"
++            "- Edge stability is intra-episode block-resample consistency, not the probability an edge is causal.\n"
++            "- Trajectory quantile intervals (2.5th-97.5th pct across simulated rollouts) measure variation across trajectories, NOT confidence intervals for the expected mean risk.\n"
++            "- Mean uncertainty from finite Monte Carlo rollouts is reported separately via the standard error (`SE = std / sqrt(n_simulations)`).\n"
++            "- Learned-twin trajectory intervals do not include uncertainty from causal graph discovery or mechanism parameter estimation.\n"
+             "- Observed common causes are assumed; hidden confounding and unseen operating regimes can invalidate estimates."
+         )
