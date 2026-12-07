@@ -6,8 +6,8 @@ CausalTwin is a Python 3.11 + Streamlit MVP for exploring **simulated** industri
 
 - **Frozen Baselines Preserved**: `v1` and `v2` equations, ground-truth graphs, and `artifacts/` benchmarks remain intact and loadable.
 - **Wave 1 Expansion (`v3`)**: Adds three observed, non-controllable variables to `v2`: `raw_material_moisture` (`% w/w`, `[0, 15]`), `particle_size_median` (`um`, `[1, 1000]`), and airborne `dust_concentration` (`g/m^3`, `[0, 150]`, distinct from settled `dust_accumulation`).
-- **Causal Discovery & Mechanisms**: Tigramite PCMCI+ (`ParCorr`, $\tau \in [0, 3]$, BH-FDR, moving-block bootstrap) plus `CausalMechanismTwin` (`Ridge` + quadratic `PolynomialFeatures` mechanisms respecting physical `STATE_BOUNDS`).
-- **Interventions & Optimizer**: Matched-CRN `do()` simulator rollouts and bounded discrete search strictly over the 4 operator controls (`feed_rate`, `cleaning_frequency`, `fan_maintenance`, `grounding_quality`), rejecting material properties and state variables.
+- **Causal Discovery & Mechanisms**: Tigramite PCMCI+ (`ParCorr`, $\tau \in [0, 3]$, BH-FDR, intra-episode moving-block bootstrap; multi-episode isolated via `analysis_mode="multiple"`) plus `CausalMechanismTwin` (`Ridge` + quadratic `PolynomialFeatures` mechanisms with causal forward-only imputation and physical `STATE_BOUNDS`).
+- **Learned-Twin Recommendations & Validation**: `engine/recommender.py` ranks bounded discrete single+pairwise interventions over the 4 operator controls (`feed_rate`, `cleaning_frequency`, `fan_maintenance`, `grounding_quality`) strictly using the learned causal twin, then runs independent paired CRN synthetic-simulator validation (`compare_paired_interventions`) with Student-$t$ intervals, abstention gates, explicit domain-constraint orientation audit (`apply_terminal_outcome_constraint`), and held-out calibration diagnostics (`calibration_insufficient` vs `calibrated`). Note: all validation is **synthetic-simulator-only**, not real-world validation.
 - **Dashboard (`app.py`)**: Five-tab Streamlit interface (`Live plant`, `Causal graph`, `What-if`, `Recommendations`, `Evidence & Validation`) supporting scenario selection (`v3` / `v2` / `v1`).
 
 ## Quick Start & Reproduction
@@ -17,7 +17,7 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Run complete automated test suite (16 tests across V1, V2, and Wave 1 V3)
+# Run complete automated test suite (35 tests across V1, V2, Wave 1 V3, Wave A, and Wave B)
 PYTHONPATH=. .venv/bin/python -m pytest -v
 
 # Regenerate frozen V2 benchmark artifacts

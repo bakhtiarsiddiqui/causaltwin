@@ -241,6 +241,11 @@ def render_dashboard(st) -> None:
         baseline_effect, proposed = compare_to_baseline(
             selected, n_simulations=20, n_steps=350, seed=int(seed), config=sim_config
         )
+        paired_whatif = compare_paired_interventions(
+            baseline_effect,
+            proposed,
+            paired=True,
+        )
         twin = fit_causal_twin(data, discovered.edges, discovered.lags_by_edge)
         twin_base_rate, _, _, _ = rollout_twin_intervention(twin, {}, n_simulations=15, n_steps=350, seed=int(seed) + 500)
         twin_rate, twin_ci, _, _ = rollout_twin_intervention(twin, selected, n_simulations=15, n_steps=350, seed=int(seed) + 500)
@@ -253,12 +258,6 @@ def render_dashboard(st) -> None:
                 and whatif_red_err <= DEFAULT_CALIBRATION_REDUCTION_MAE_THRESHOLD
             )
             else "calibration_insufficient"
-        )
-
-        paired_whatif = compare_paired_interventions(
-            baseline_effect,
-            proposed,
-            paired=True,
         )
         base_se_label = (
             f"mean SE ±{baseline_effect.mean_standard_error:.3f}"
