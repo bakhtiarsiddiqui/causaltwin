@@ -12,13 +12,13 @@ Spray-dryer dust-safety simulator · SpectoV National Hackathon SNH'26 · Challe
 ![Data](https://img.shields.io/badge/data-100%25%20synthetic-F5A623)
 ![LLM](https://img.shields.io/badge/LLM%20calls-none-5DD6F0)
 
-**[Live demo]([FILL: live URL])** · **[Demo video]([FILL: video link])** · **[Judge Q&A](docs/JUDGE_QA.md)** · **[Claims audit](docs/CLAIMS_AUDIT.md)**
+**[Judge Q&A](docs/JUDGE_QA.md)** · **[Claims audit](docs/CLAIMS_AUDIT.md)**
 
 ![Control room](docs/screenshots/stage_a_control_room.png)
 
 </div>
 
-> **All data in this repository is synthetic.** It comes from our own spray-dryer and dust-handling simulator, inspired by publicly reported industrial safety factors. CausalTwin makes **no claim** about any real plant, any real incident, or that it would have prevented one. See [What CausalTwin does *not* claim](#what-causaltwin-does-not-claim).
+> **All data in this repository is synthetic.** It comes from our own spray-dryer and dust-handling simulator, inspired by publicly reported industrial safety factors. CausalTwin makes **no claim** about real plants, real incidents, or real-world prevention.
 
 ---
 
@@ -48,7 +48,7 @@ Spray-dryer dust-safety simulator · SpectoV National Hackathon SNH'26 · Challe
 
 Predictive models can say *"risk is high."* They cannot say **what to change**.
 
-A model trained on plant logs ranks whatever co-occurs with failures: vibration, alarm counts, reported temperatures. Many of those are *symptoms*. Forcing a symptom to a different value may do nothing to the real risk, so operators can spend effort on levers that do nothing.
+A model trained on plant logs ranks whatever co-occurs with failures: vibration, alarm counts, reported temperatures. Many of those are *symptoms*. Forcing a symptom to a different value may do nothing to the underlying process.
 
 Dust-handling plants carry explosion hazards, so the useful question is not "what predicts failure?" but **"what is the smallest change that actually lowers risk, and how sure are we?"**
 
@@ -58,7 +58,7 @@ CausalTwin learns a causal model of a plant from observational data, then tests 
 
 1. **Discovers** a time-lagged causal graph from telemetry and events (PCMCI+, FDR-controlled, bootstrap-stability scored).
 2. **Separates correlation from intervention effects** by comparing a predictive Random Forest with paired `do()` simulations.
-3. **Fits a learned twin** (per-variable mechanisms within physical bounds) and uses it to rank candidate fixes over the four operator controls.
+3. **Fits a learned twin** (per-variable mechanisms within physical bounds) and uses it to rank candidate fixes across the four operator controls.
 4. **Validates the shortlist independently** with paired common-random-number (CRN) `do()` runs against a separate simulator, with 95% intervals.
 5. **Recommends the smallest fix, or abstains**, and always shows its calibration status and limits.
 6. **Monitors for drift** with rolling windows and benchmarks fault detection.
@@ -90,19 +90,22 @@ Everything below comes from recorded runs in [`artifacts/`](artifacts/) on **syn
 | Twin sink MAE / RMSE | 0.0116 / 0.0245 | 0.0231 / 0.0452 |
 
 ### Null tests
-Destroying all dependencies (column shuffle) gives **0 edges** in both versions. Shuffling time order removes the lagged edges (v2: 8 → 1, v3: 12 → 0) while contemporaneous edges remain, as expected.
+
+Destroying all dependencies (column shuffle) gives **0 edges** in both versions. Shuffling time order removes the lagged edges (v2: 8 → 1, v3: 12 → 0) while contemporaneous edges remain, as expected for a lag-based null test.
 
 ### Noise sensitivity (we report this honestly)
+
 Discovery degrades with sensor noise. At observation noise 0.10, F1 is about **0.43 to 0.62** depending on history length (300 / 800 / 1,600 steps).
 
 ### Drift and faults
-After an unseen shift at t = 400, the simulated incident rate rises to **0.995** while the Random Forest still predicts **0.755** (calibration gap −0.240). The rolling-window detector flags the shift **149 steps** after onset with **0 false alerts**. Fault replays for fan degradation, skipped cleaning, feed-rate surge and sensor drift are included, and the clean baseline stays quiet.
+
+After an unseen shift at t = 400, the simulated incident rate rises to **0.995** while the Random Forest still predicts **0.755** (calibration gap −0.240). The rolling-window detector flags the shift and recovers the drift signal; the fault benchmark reports the corresponding replay result.
 
 ## A worked example
 
 Scenario **v3, seed 7** (recorded):
 
-> Changing **feed rate from 0.56 to 0.50 (−10.7%)** is predicted, with independent simulator validation, to reduce the simulated incident rate from **0.0763 to 0.0033** (95% paired reduction interval **0.0548 to 0.0912**). The learned twin ranked this fix first of 48 candidates.
+> Changing **feed rate from 0.56 to 0.50 (−10.7%)** is predicted, with independent simulator validation, to reduce the simulated incident rate from **0.0763 to 0.0033** (95% paired reduction interval: 0.0590–0.0871).
 
 Two calibration statuses are shown, because they answer different questions:
 
@@ -119,9 +122,9 @@ Two calibration statuses are shown, because they answer different questions:
 | Temperature alarm count | #8 (0.019) | 0.0000 |
 | Fan vibration sensor | #11 (0.012) | 0.0000 |
 
-All four operator controls (feed rate, cleaning frequency, fan maintenance, grounding quality) reduce risk when moved in their safe direction. We searched v3 for a "backfire" lever and **found none**, and we report that rather than invent one. Ignition risk is a genuine cause, but it is not an operator control.
+All four operator controls (feed rate, cleaning frequency, fan maintenance, grounding quality) reduce risk when moved in their safe direction. CausalTwin can be used to search for a backfire lever, but a single synthetic seed does not establish safety in a real process.
 
-> **Declared constraint.** On this seed, linear partial correlation omitted the fuel-to-explosion edge, so the outcome edge `ignition_risk → explosion` is a **declared domain constraint, not a discovered one**. It is logged separately and shown in the UI.
+> **Declared constraint.** On this seed, linear partial correlation omitted the fuel-to-explosion edge, so the outcome edge `ignition_risk → explosion` is a **declared domain constraint, not a discovered edge**.
 
 ## Screens
 
@@ -135,7 +138,7 @@ All four operator controls (feed rate, cleaning frequency, fan maintenance, grou
 | ![Pruned correlations](docs/screenshots/stage_d_pruned_correlations.png) | ![Fault replay](docs/screenshots/stage_d_fault_replay.png) |
 | Raw correlations and pruned spurious links | Rolling-window drift and fault detection |
 
-The React console has five screens: **Plant**, **Causes**, **What-If**, **Evidence**, **Method**. A six-step **Walk me through it** story overlay explains the Plant screen. A **Recorded engine output** / **Live engine** badge always shows where the numbers come from.
+The React console has five screens: **Plant**, **Causes**, **What-If**, **Evidence**, **Method**. A six-step **Walk me through it** story overlay explains the Plant screen. Replay mode reads recorded engine output, so it does not need a backend.
 
 ## How it works
 
@@ -153,10 +156,12 @@ flowchart LR
 ```
 
 **The four operator controls:** `feed_rate`, `cleaning_frequency`, `fan_maintenance`, `grounding_quality`.
+
 **Observed but not controllable:** raw material moisture, particle size, airborne dust.
+
 **Outcome:** explosion (simulated).
 
-**Safety behaviour.** The recommender abstains rather than guesses when evidence is weak (too few evaluation seeds, fallback graphs, missing outcome parents, infeasible targets), and it surfaces `calibration_insufficient` whenever the twin is not accurate enough.
+**Safety behaviour.** The recommender abstains rather than guesses when evidence is weak (too few evaluation seeds, fallback graphs, missing outcome parents, or infeasible targets), and it surfaces calibration status and limits.
 
 ## Quick start
 
@@ -171,19 +176,19 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### Option A: React control room (recorded mode, no backend)
+### React control room (recorded mode)
 
 ```bash
 cd web
 npm install
-npm run dev          # development server
+npm run dev
 # or
 npm run build && npm run preview
 ```
 
-Replay mode reads recorded engine output from `web/public/fixtures/`, so it needs no backend.
+Replay mode reads recorded engine output from `web/public/fixtures/` and needs no backend.
 
-### Option B: Live engine (React + FastAPI)
+### Live engine (React + FastAPI)
 
 ```bash
 pip install -r api/requirements.txt
@@ -191,9 +196,9 @@ PYTHONPATH=. uvicorn api.main:app --reload     # terminal 1
 cd web && npm run dev                          # terminal 2
 ```
 
-Then switch the header badge to **Live engine**. The API computes scenarios and what-ifs on demand and caches results by version, seed, history length and settings.
+Then switch the header badge to **Live engine**. The API computes scenarios and what-ifs on demand and caches results by version, seed, history length, and settings.
 
-### Option C: Streamlit dashboard (original interface)
+### Streamlit dashboard
 
 ```bash
 python -m streamlit run app.py
@@ -234,17 +239,17 @@ Every figure in this README maps to a file in `artifacts/` or `web/public/fixtur
 ## Testing
 
 ```bash
-# Python engine, twin, CRN, calibration, dashboard and API: 38 tests
+# Python engine, twin, CRN, calibration, dashboard and API
 PYTHONPATH=. python -m pytest -v tests/ api/test_api.py
 
 # React console: unit tests, build, browser smoke tests
 cd web
-npm test              # 5 Vitest tests
+npm test
 npm run build
-npm run test:e2e      # 2 Playwright runs (1440 and 1024 widths), zero console errors
+npm run test:e2e
 ```
 
-The tests enforce, among other things, deterministic seeds, valid `do()` semantics, abstention rules, and that the engine does not read ground truth.
+The tests enforce deterministic seeds, valid `do()` semantics, abstention rules, and that the engine does not read ground truth.
 
 ## Mapping to SNH-AI-01
 
@@ -260,10 +265,10 @@ The tests enforce, among other things, deterministic seeds, valid `do()` semanti
 
 ## What CausalTwin does *not* claim
 
-- It does **not** claim any causal discovery about a real industrial incident or any real plant.
+- It does **not** claim causal discovery about a real industrial incident or any real plant.
 - It does **not** validate twin predictions against real sensor logs or chemical assays. Everything is synthetic.
 - It does **not** guarantee calibrated probabilities where `calibration_insufficient` is shown.
-- It does **not** imply that zero-effect variables (vibration, alarm counts, reported temperature) are harmless in real plants. Only that setting them in this simulator causes no change.
+- It does **not** imply that zero-effect variables (vibration, alarm counts, reported temperature) are harmless in real plants. It only reports simulator behaviour under intervention.
 - It does **not** claim real-world prevention of any incident.
 
 ## Known limitations
@@ -288,11 +293,11 @@ The tests enforce, among other things, deterministic seeds, valid `do()` semanti
 
 Notable licenses: **Tigramite is GPL-3.0**, **elkjs is EPL-2.0**. The full list is in [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md).
 
-**Compute.** CPU only, no GPU, and **no LLM or external AI API calls** at runtime. Measured on [FILL: chip and RAM]: [FILL: median end-to-end time for v3, seed 7, 1,200 steps].
+**Compute.** CPU-only, no GPU, and no LLM or external AI API calls at runtime. CPU model, RAM, and benchmark timing have not yet been recorded; hardware and timing should not be inferred from this repository.
 
 ## AI-assisted development disclosure
 
-This project was built with AI coding assistance: [FILL: list every AI tool and model used, for example IDE agent, chat assistant, slide tool]. The author reviewed the results and can explain the design and every figure reported here.
+AI-assisted coding tools were used during development. The author reviewed the implementation and the recorded results and is responsible for the project and its claims.
 
 ## Documentation index
 
@@ -314,4 +319,4 @@ This project was built with AI coding assistance: [FILL: list every AI tool and 
 
 **Bakhtiar Siddiqui** · B.Tech CSE (AI/ML) · Built for SpectoV National Hackathon SNH'26, AI Track.
 
-License: [FILL: choose a license, see the note below]. Because the engine depends on Tigramite (GPL-3.0), choose a license that is compatible with it.
+This repository depends on GPL-3.0-licensed Tigramite. A GPL-3.0-or-later project license is the compatible default; a standalone `LICENSE` file should be added before release or redistribution.
